@@ -76,6 +76,9 @@ pub struct Task {
     /// When the request was queued; used to fail fast (503) when no backend
     /// can ever serve it instead of letting the client hang forever.
     pub queued_at: std::time::Instant,
+    /// How many times this request went back to the queue after its backend
+    /// failed (connection error or 5xx). Bounded by [`MAX_REQUEUES`].
+    pub requeues: u8,
 }
 
 /// Which API flavours a backend speaks — and, on the route side of the
@@ -644,6 +647,11 @@ pub struct BackendStatus {
     /// no listing endpoint); for backends that can, the union is a no-op in
     /// practice because the declared names are also the discovered ones.
     pub declared_models: Vec<String>,
+    /// While `Some(t)` and `t` is in the future, the backend is cooling down
+    /// after a failed inference call and takes no new inference requests.
+    pub down_until: Option<std::time::Instant>,
+    /// Consecutive failed inference calls; each one doubles the cooldown.
+    pub fail_streak: u32,
 }
 
 pub struct AppState {
@@ -709,6 +717,9 @@ pub struct AppState {
     /// gigabytes to pile up; this bounds it in bytes. Read and updated only
     /// under the `queues` lock, so the checks are atomic with the push/pop.
     pub queued_bytes: std::sync::atomic::AtomicU64,
+    /// Base cooldown, in milliseconds, after a backend fails an inference
+    /// call (`settings.backend_cooldown_secs`, default 5 s).
+    pub backend_cooldown_ms: std::sync::atomic::AtomicU64,
 }
 
 /// One line of the TUI Logs panel: a request entering ("IN") or leaving
@@ -732,6 +743,55 @@ pub struct LogEvent {
 
 /// Half-life of a user's fair-share score: load older than this counts half
 /// as much when deciding whose turn it is.
+/// Default base cooldown after a failed inference call.
+pub const DEFAULT_BACKEND_COOLDOWN_MS: u64 = 5_000;
+/// A request goes back to the queue at most this many times after a backend
+/// failure; the next failure is answered to the client.
+pub const MAX_REQUEUES: u8 = 2;
+
+/// Inference routes. A 5xx or a transport error on one of them counts against
+/// the backend, and the request may go back to the queue.
+fn is_inference_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/chat"
+            | "/api/generate"
+            | "/api/embed"
+            | "/api/embeddings"
+            | "/v1/chat/completions"
+            | "/v1/completions"
+            | "/v1/embeddings"
+    )
+}
+
+/// True while the backend is cooling down after a failed inference call.
+fn backend_cooling(b: &BackendStatus, now: std::time::Instant) -> bool {
+    b.down_until.is_some_and(|t| now < t)
+}
+
+/// Record a failed inference call: the cooldown doubles with each failure in
+/// a row (base, 2x, 4x, 8x), capped at 12x the base (60 s at the default).
+fn mark_backend_failed(
+    b: &mut BackendStatus,
+    base_ms: u64,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    b.fail_streak = b.fail_streak.saturating_add(1);
+    let factor = 1u64 << (b.fail_streak - 1).min(4);
+    let ms = base_ms
+        .saturating_mul(factor)
+        .min(base_ms.saturating_mul(12));
+    let cooldown = std::time::Duration::from_millis(ms);
+    b.down_until = Some(now + cooldown);
+    cooldown
+}
+
+/// A served inference call ends the failure streak.
+fn mark_backend_ok(b: &mut BackendStatus) {
+    b.fail_streak = 0;
+    b.down_until = None;
+}
+
 const FAIR_SHARE_HALF_LIFE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Recent scheduling load for one user, as an exponentially decaying score.
@@ -852,6 +912,8 @@ impl AppState {
                 family_fail_counts: HashMap::new(),
                 forced_api: ApiSet::EMPTY,
                 declared_models: declared.get(i).cloned().unwrap_or_default(),
+                down_until: None,
+                fail_streak: 0,
             })
             .collect();
 
@@ -891,6 +953,7 @@ impl AppState {
             log_content_limit,
             max_queued_bytes,
             queued_bytes: std::sync::atomic::AtomicU64::new(0),
+            backend_cooldown_ms: std::sync::atomic::AtomicU64::new(DEFAULT_BACKEND_COOLDOWN_MS),
         }
     }
 
@@ -1428,6 +1491,9 @@ async fn health_check_round(
             b.known_bad_endpoints.clear();
             b.rejected_families.clear();
             b.family_fail_counts.clear();
+            // A restarted backend starts without cooldown.
+            b.down_until = None;
+            b.fail_streak = 0;
         }
 
         let newly_bad: Vec<String> = probe
@@ -1607,6 +1673,7 @@ pub async fn run_worker(state: Arc<AppState>) {
                 }
 
                 let limits = state.model_limits.lock_or_recover();
+                let sel_now = std::time::Instant::now();
 
                 // Try users in candidate order. Within a user's queue, pick
                 // the FIRST routable task (not just the front) so an
@@ -1660,6 +1727,13 @@ pub async fn run_worker(state: Arc<AppState>) {
                                         state.max_concurrent_per_backend,
                                     );
                                 let no_op = metadata || !control_busy.contains(i);
+                                // A backend cooling down after a failed
+                                // call takes no new work (metadata excepted).
+                                let cooling = !metadata && backend_cooling(b, sel_now);
+                                if cooling {
+                                    debug!("Backend {} rejected: cooling down", b.url);
+                                    return false;
+                                }
                                 if !online || !free || !no_op {
                                     debug!(
                                         "Backend {} rejected: online={}, active={}/{}, control_op={}",
@@ -2000,6 +2074,11 @@ pub async fn run_worker(state: Arc<AppState>) {
                     // path, so the TUI counted blocked, abandoned and errored
                     // requests as throughput.
                     let mut delivered = false;
+                    // Backend health bookkeeping and requeue decision.
+                    let inference = !metadata && is_inference_path(&task.path);
+                    let mut host_failed = false;
+                    let mut host_ok = false;
+                    let mut requeue_now = false;
 
                     let is_blocked = {
                         let user_ips = state_clone.user_ips.lock_or_recover();
@@ -2039,13 +2118,51 @@ pub async fn run_worker(state: Arc<AppState>) {
                         attach_backend_token(&mut headers, backend_token.as_deref());
 
                         let res_fut = client_clone
-                            .request(task.method, &url)
+                            .request(task.method.clone(), &url)
                             .headers(headers)
-                            .body(task.body)
+                            .body(task.body.clone())
                             .send();
 
-                        match res_fut.await {
-                            Ok(response) => {
+                        let outcome = res_fut.await;
+                        // A 5xx or a transport error (not a timeout: a slow
+                        // call is not a dead host) counts against the backend.
+                        // The request goes back to the queue instead of failing,
+                        // up to MAX_REQUEUES times, while the client still waits.
+                        host_failed = inference
+                            && match &outcome {
+                                Ok(r) => r.status().is_server_error(),
+                                Err(e) => !e.is_timeout(),
+                            };
+                        host_ok =
+                            inference && matches!(&outcome, Ok(r) if !r.status().is_server_error());
+                        requeue_now = host_failed
+                            && task.requeues < MAX_REQUEUES
+                            && !task.responder.is_closed();
+                        if requeue_now {
+                            let why = match &outcome {
+                                Ok(r) => format!("status {}", r.status().as_u16()),
+                                Err(e) => format!("error: {}", e),
+                            };
+                            warn!(
+                                "Backend {} failed {} {} for user {} ({}); requeued ({}/{})",
+                                backend_url,
+                                method_str,
+                                path_str,
+                                user_id,
+                                why,
+                                task.requeues + 1,
+                                MAX_REQUEUES
+                            );
+                            log_out(
+                                format!("requeued after backend failure ({})", why),
+                                Some(backend_url.clone()),
+                                None,
+                            );
+                        }
+                        let outcome = if requeue_now { None } else { Some(outcome) };
+                        match outcome {
+                            None => {}
+                            Some(Ok(response)) => {
                                 let status = response.status();
                                 let mut headers = response.headers().clone();
                                 headers.remove(axum::http::header::TRANSFER_ENCODING);
@@ -2155,7 +2272,7 @@ pub async fn run_worker(state: Arc<AppState>) {
                                     }
                                 }
                             }
-                            Err(e) => {
+                            Some(Err(e)) => {
                                 let err_msg = Arc::new(format!("upstream error: {}", e));
                                 state_clone.reqlog.log(crate::reqlog::ReqRecord {
                                     ts: crate::reqlog::now_unix_millis(),
@@ -2214,6 +2331,35 @@ pub async fn run_worker(state: Arc<AppState>) {
                         if delivered {
                             b.processed_count += 1;
                         }
+                        if host_failed {
+                            let base = state_clone
+                                .backend_cooldown_ms
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let cooldown = mark_backend_failed(b, base, std::time::Instant::now());
+                            warn!(
+                                "Backend {} cooling down for {} ms (failure {} in a row)",
+                                b.url,
+                                cooldown.as_millis(),
+                                b.fail_streak
+                            );
+                        } else if host_ok {
+                            mark_backend_ok(b);
+                        }
+                    }
+                    if requeue_now {
+                        let mut task = task;
+                        task.requeues += 1;
+                        state_clone.queued_bytes.fetch_add(
+                            task.body.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        state_clone
+                            .queues
+                            .lock_or_recover()
+                            .entry(user_id.clone())
+                            .or_default()
+                            .push_front(task);
+                        state_clone.notify.notify_one();
                     }
                     state_clone.backend_freed.notify_one();
                 });
@@ -2332,6 +2478,7 @@ pub async fn proxy_handler(
         requested_model: requested_model.clone(),
         stuck_warned: false,
         queued_at: std::time::Instant::now(),
+        requeues: 0,
     };
 
     {
@@ -2615,6 +2762,8 @@ mod tests {
             family_fail_counts: HashMap::new(),
             forced_api: BackendApiType::EMPTY,
             declared_models: Vec::new(),
+            down_until: None,
+            fail_streak: 0,
         }
     }
 
@@ -3159,6 +3308,7 @@ mod tests {
                 requested_model: Some("no-such-model-xyz".to_string()),
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
         }
 
@@ -3251,6 +3401,7 @@ mod tests {
                 requested_model: Some("llama3".to_string()),
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
         rx
     }
@@ -3557,6 +3708,7 @@ mod tests {
                 requested_model: Some("qwen3.8-27b".to_string()),
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
         rx
     }
@@ -3908,6 +4060,7 @@ mod tests {
                     requested_model: None,
                     stuck_warned: false,
                     queued_at: std::time::Instant::now(),
+                    requeues: 0,
                 });
             }
         }
@@ -4055,6 +4208,7 @@ mod tests {
                     requested_model: None,
                     stuck_warned: false,
                     queued_at: now,
+                    requeues: 0,
                 });
         }
 
@@ -4441,6 +4595,7 @@ mod tests {
                 requested_model: None,
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
 
         let worker = tokio::spawn(run_worker(state.clone()));
@@ -4600,6 +4755,7 @@ mod tests {
                 requested_model: Some(model.to_string()),
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
         rx
     }
@@ -4927,5 +5083,274 @@ mod tests {
 
         worker.abort();
         mock1.1.abort();
+    }
+}
+
+/// Tests for the backend cooldown and the requeue of a request whose
+/// backend failed. They start real local HTTP backends, so they live apart
+/// from the `tests` module.
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+
+    type Script = Arc<dyn Fn(usize) -> (u16, u64) + Send + Sync>;
+
+    fn cooldown_state(urls: Vec<String>) -> Arc<AppState> {
+        Arc::new(AppState::new(
+            urls.into_iter().map(|u| (u, None)).collect(),
+            5,     // request timeout
+            86400, // load keep alive
+            30,    // stuck_timeout
+            1,     // max concurrent per backend
+            "appconf.yaml".into(),
+            Vec::new(),
+            crate::reqlog::RequestLogger::disabled(),
+            65_536,
+            512 * 1024 * 1024,
+        ))
+    }
+
+    /// Mark every backend as an online Ollama that lists `llama3`.
+    fn arm_all(state: &Arc<AppState>) {
+        for b in state.backends.lock_or_recover().iter_mut() {
+            b.is_online = true;
+            b.api_type = BackendApiType::Ollama;
+            b.available_models = Arc::new(["llama3".to_string()].into_iter().collect());
+        }
+    }
+
+    fn enqueue(state: &Arc<AppState>, user: &str) -> mpsc::Receiver<ResponsePart> {
+        let (tx, rx) = mpsc::channel(32);
+        let body = Bytes::from(r#"{"model":"llama3","messages":[]}"#);
+        state.queued_bytes.fetch_add(body.len() as u64, SeqCst);
+        state
+            .queues
+            .lock_or_recover()
+            .entry(user.to_string())
+            .or_default()
+            .push_back(Task {
+                method: Method::POST,
+                user: "127.0.0.1:41000".to_string(),
+                path: "/api/chat".into(),
+                headers: HeaderMap::new(),
+                body,
+                responder: tx,
+                requested_model: Some("llama3".to_string()),
+                stuck_warned: false,
+                queued_at: std::time::Instant::now(),
+                requeues: 0,
+            });
+        rx
+    }
+
+    /// First part the client receives: `Some(status)`, or `None` when the
+    /// proxy reported a transport error instead of a status.
+    async fn first_status(rx: &mut mpsc::Receiver<ResponsePart>) -> Option<u16> {
+        let part = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("no response within 15 s")
+            .expect("responder closed");
+        match part {
+            ResponsePart::Status(s, _) => Some(s.as_u16()),
+            ResponsePart::Error(_) => None,
+            ResponsePart::Chunk(_) => panic!("chunk before status"),
+        }
+    }
+
+    /// Ollama-like mock: lists `llama3` on `/api/tags`; every inference POST
+    /// is counted, recorded, and answered with `script(call_index)` =
+    /// (status, delay ms). 5xx answers carry a dead-runner error body.
+    async fn spawn_scripted_backend(
+        script: Script,
+    ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<Bytes>>>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<Bytes>>> = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted backend");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let (c, b) = (calls.clone(), bodies.clone());
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/{*path}",
+                axum::routing::any(
+                    move |method: Method, uri: axum::extract::OriginalUri, body: Bytes| {
+                        let (c, b, script) = (c.clone(), b.clone(), script.clone());
+                        async move {
+                            let path = uri.0.path().to_string();
+                            if method == Method::GET && path == "/api/tags" {
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({"models": [{"name": "llama3"}]})),
+                                );
+                            }
+                            if method != Method::POST {
+                                return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({})));
+                            }
+                            let n = c.fetch_add(1, SeqCst);
+                            b.lock_or_recover().push(body);
+                            let (status, delay) = script(n);
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            let status = StatusCode::from_u16(status).expect("status");
+                            if status.is_server_error() {
+                                (
+                                    status,
+                                    axum::Json(serde_json::json!(
+                                        {"error": "llama runner process has terminated"}
+                                    )),
+                                )
+                            } else {
+                                (
+                                    status,
+                                    axum::Json(serde_json::json!(
+                                        {"message": {"role": "assistant", "content": "ok"}, "done": true}
+                                    )),
+                                )
+                            }
+                        }
+                    },
+                ),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+        (url, calls, bodies)
+    }
+
+    /// Mock that lists `llama3` but closes every inference connection without
+    /// answering (a host that died between two health probes).
+    async fn spawn_dropping_backend() -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let posts = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dropping backend");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let p = posts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let p = p.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if head.starts_with("GET /api/tags") {
+                        let body = r#"{"models":[{"name":"llama3"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if head.starts_with("POST") {
+                        p.fetch_add(1, SeqCst);
+                        // Drop the socket without an answer.
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        (url, posts)
+    }
+
+    fn always(status: u16, delay_ms: u64) -> Script {
+        Arc::new(move |_| (status, delay_ms))
+    }
+
+    /// S5c of the field test: a host that answers 500 at once used to receive
+    /// every waiting request while the healthy host was busy.
+    #[tokio::test]
+    async fn fast_500_backend_does_not_swallow_the_queue() {
+        let (bad, bad_calls, _) = spawn_scripted_backend(always(500, 0)).await;
+        let (good, _, _) = spawn_scripted_backend(always(200, 150)).await;
+        let state = cooldown_state(vec![bad, good]);
+        arm_all(&state);
+        let mut rxs: Vec<_> = (0..4).map(|_| enqueue(&state, "priming")).collect();
+        let worker = tokio::spawn(run_worker(state.clone()));
+        for rx in rxs.iter_mut() {
+            assert_eq!(first_status(rx).await, Some(200));
+        }
+        worker.abort();
+        assert!(
+            bad_calls.load(SeqCst) <= 1,
+            "the failing host kept getting calls"
+        );
+    }
+
+    /// S5 of the field test: a host that drops connections (died after the
+    /// last probe) used to turn the whole queue into errors.
+    #[tokio::test]
+    async fn dropping_backend_does_not_swallow_the_queue() {
+        let (bad, bad_posts) = spawn_dropping_backend().await;
+        let (good, _, _) = spawn_scripted_backend(always(200, 150)).await;
+        let state = cooldown_state(vec![bad, good]);
+        arm_all(&state);
+        let mut rxs: Vec<_> = (0..4).map(|_| enqueue(&state, "priming")).collect();
+        let worker = tokio::spawn(run_worker(state.clone()));
+        for rx in rxs.iter_mut() {
+            assert_eq!(first_status(rx).await, Some(200));
+        }
+        worker.abort();
+        assert!(
+            bad_posts.load(SeqCst) <= 1,
+            "the dead host kept getting calls"
+        );
+    }
+
+    /// A request is tried at most 1 + MAX_REQUEUES (= 3) times; the third
+    /// failure reaches the client.
+    #[tokio::test]
+    async fn request_gets_the_error_after_two_requeues() {
+        let (bad, bad_calls, _) = spawn_scripted_backend(always(500, 0)).await;
+        let state = cooldown_state(vec![bad]);
+        arm_all(&state);
+        state.backend_cooldown_ms.store(50, SeqCst);
+        let mut rx = enqueue(&state, "priming");
+        let worker = tokio::spawn(run_worker(state.clone()));
+        assert_eq!(first_status(&mut rx).await, Some(500));
+        worker.abort();
+        assert_eq!(bad_calls.load(SeqCst), 3);
+    }
+
+    /// After the cooldown the host is tried again; a success clears its
+    /// failure streak.
+    #[tokio::test]
+    async fn backend_serves_again_after_its_cooldown() {
+        let script: Script = Arc::new(|n| if n == 0 { (500, 0) } else { (200, 0) });
+        let (url, calls, _) = spawn_scripted_backend(script).await;
+        let state = cooldown_state(vec![url]);
+        arm_all(&state);
+        state.backend_cooldown_ms.store(50, SeqCst);
+        let mut rx = enqueue(&state, "priming");
+        let worker = tokio::spawn(run_worker(state.clone()));
+        assert_eq!(first_status(&mut rx).await, Some(200));
+        worker.abort();
+        assert_eq!(calls.load(SeqCst), 2);
+        let b = &state.backends.lock_or_recover()[0];
+        assert_eq!(b.fail_streak, 0);
+        assert!(b.down_until.is_none());
+    }
+
+    /// A host that comes back online (restarted) starts without cooldown.
+    #[tokio::test]
+    async fn health_round_clears_cooldown_of_a_restarted_backend() {
+        let (url, _, _) = spawn_scripted_backend(always(200, 0)).await;
+        let state = cooldown_state(vec![url]);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            backends[0].is_online = false;
+            backends[0].down_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+            backends[0].fail_streak = 3;
+        }
+        let client = state.client.clone();
+        health_check_round(&state, &client, true, Duration::from_secs(2)).await;
+        let b = &state.backends.lock_or_recover()[0];
+        assert!(b.is_online);
+        assert!(b.down_until.is_none());
+        assert_eq!(b.fail_streak, 0);
     }
 }

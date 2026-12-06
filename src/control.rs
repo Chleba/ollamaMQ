@@ -1727,6 +1727,8 @@ mod tests {
             family_fail_counts: HashMap::new(),
             forced_api: BackendApiType::EMPTY,
             declared_models: Vec::new(),
+            down_until: None,
+            fail_streak: 0,
         }
     }
 

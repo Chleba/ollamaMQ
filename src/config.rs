@@ -88,6 +88,11 @@ pub struct Settings {
     /// one oversized body can never deadlock the proxy against itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_queued_bytes: Option<u64>,
+    /// Base cooldown, in seconds, for a backend after a failed inference
+    /// call (5xx or transport error). It doubles with each failure in a row,
+    /// capped at 12x (default 5 s, so at most 60 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_cooldown_secs: Option<u64>,
 }
 
 /// One backend entry from the `backends:` list.
