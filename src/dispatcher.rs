@@ -1796,7 +1796,11 @@ pub async fn run_worker(state: Arc<AppState>) {
                         //            start; loading the requested model evicts nothing);
                         //   tier 3 — last resort: the backend has a DIFFERENT model loaded; on-demand
                         //            loading would evict it (slow, and may fail).
-                        let eligible_indices = if let Some(ref model) = task_ref.requested_model {
+                        // No eligible backend (all busy, offline or cooling): there is
+                        // nothing to tier, and the request waits below.
+                        let eligible_indices = if eligible_indices.is_empty() {
+                            eligible_indices
+                        } else if let Some(ref model) = task_ref.requested_model {
                             let tier1: Vec<usize> = eligible_indices
                                 .iter()
                                 .cloned()
@@ -3966,6 +3970,78 @@ mod tests {
 
         worker.abort();
         mock0.1.abort();
+    }
+
+    /// Captured log output of the current thread (`tokio::test` runs the
+    /// worker on the test thread), for asserting on warnings.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock_or_recover().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock_or_recover()).into_owned()
+        }
+    }
+
+    /// Every backend busy: the eligible set is empty and the request waits
+    /// for a free slot. That is not tier 3 (nothing is about to be evicted),
+    /// so the tier-3 eviction warning must not fire. It used to fire on every
+    /// dispatch pass while a queue waited, ~7,500 times in one busy night.
+    #[tokio::test]
+    async fn busy_backends_do_not_log_the_tier3_eviction_warning() {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let mock0 = spawn_mock_backend(QWEN_V1_MODELS, None).await;
+        let state = new_test_state(vec![mock0.0.clone()]);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            lmstudio_backend_state(
+                &mut backends[0],
+                &["qwen3.8-27b"],
+                &["qwen3.8-27b"],
+                lm_native_loaded("qwen3.8-27b", "Qwen"),
+            );
+            backends[0].active_requests = 1; // its only slot is taken
+        }
+
+        let _rx = enqueue_qwen_request(&state);
+        let worker = tokio::spawn(run_worker(state.clone()));
+
+        // The dispatcher has examined the waiting request once it warns that
+        // no backend is free.
+        let examined = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !logs.text().contains("No backend free") {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        worker.abort();
+        mock0.1.abort();
+
+        let text = logs.text();
+        assert!(examined.is_ok(), "the request was never examined:\n{text}");
+        assert!(
+            !text.contains("every eligible backend has a different model loaded"),
+            "tier-3 warning with no eligible backend:\n{text}"
+        );
     }
 
     /// Accept connections and never answer them — a backend that is reachable
