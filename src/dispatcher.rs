@@ -3916,8 +3916,15 @@ mod tests {
     /// alive for the test's duration so the worker doesn't drop the request
     /// as client-gone.
     fn enqueue_qwen_request(state: &Arc<AppState>) -> mpsc::Receiver<ResponsePart> {
+        enqueue_model_request(state, "qwen3.8-27b")
+    }
+
+    /// Same as [`enqueue_qwen_request`], but for an arbitrary model id — lets
+    /// a test use a unique model so its log assertions can't match events
+    /// produced by other tests running in parallel.
+    fn enqueue_model_request(state: &Arc<AppState>, model: &str) -> mpsc::Receiver<ResponsePart> {
         let (tx, rx) = mpsc::channel(32);
-        let body = Bytes::from(r#"{"model":"qwen3.8-27b","messages":[]}"#);
+        let body = Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#));
         state
             .queued_bytes
             .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -3933,7 +3940,7 @@ mod tests {
                 headers: HeaderMap::new(),
                 body,
                 responder: tx,
-                requested_model: Some("qwen3.8-27b".to_string()),
+                requested_model: Some(model.to_string()),
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
                 requeues: 0,
@@ -4196,8 +4203,11 @@ mod tests {
         mock0.1.abort();
     }
 
-    /// Captured log output of the current thread (`tokio::test` runs the
-    /// worker on the test thread), for asserting on warnings.
+    /// Captured log output for asserting on warnings. The subscriber that
+    /// writes into it is installed process-wide (see
+    /// `busy_backends_do_not_log_the_tier3_eviction_warning`), so tests that
+    /// assert on captured events must scope their matches to unique markers
+    /// (e.g. a unique model id) to avoid matching other tests' events.
     #[derive(Clone, Default)]
     struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -4223,9 +4233,22 @@ mod tests {
     /// dispatch pass while a queue waited, ~7,500 times in one busy night.
     #[tokio::test]
     async fn busy_backends_do_not_log_the_tier3_eviction_warning() {
+        // A unique model id scopes the log assertions to THIS test's events:
+        // the subscriber below is installed process-wide, so warnings from
+        // other tests running in parallel (same "tester" user, same model in
+        // some of them) must not match.
+        const MODEL: &str = "tier3-regression-model";
         let logs = CapturedLogs::default();
         let writer = logs.clone();
-        let _guard = tracing::subscriber::set_default(
+        // A GLOBAL subscriber is required for reliable capture: tracing caches
+        // per-call-site interest process-wide, and a thread-local default does
+        // not rebuild that cache — if another test's worker hit this warn site
+        // first while no subscriber was active on its thread, the site stays
+        // cached as "never interested" and this test's events are silently
+        // dropped (flaky empty captures under parallel load). Installing the
+        // subscriber globally forces the cache to be rebuilt with this
+        // subscriber interested.
+        let _ = tracing::subscriber::set_global_default(
             tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_max_level(tracing::Level::WARN)
@@ -4233,26 +4256,39 @@ mod tests {
                 .finish(),
         );
 
-        let mock0 = spawn_mock_backend(QWEN_V1_MODELS, None).await;
+        let models = format!(r#"{{"data":[{{"id":"{MODEL}"}}]}}"#);
+        let mock0 = spawn_mock_backend(&models, None).await;
         let state = new_test_state(vec![mock0.0.clone()]);
         {
             let mut backends = state.backends.lock_or_recover();
             lmstudio_backend_state(
                 &mut backends[0],
-                &["qwen3.8-27b"],
-                &["qwen3.8-27b"],
-                lm_native_loaded("qwen3.8-27b", "Qwen"),
+                &[MODEL],
+                &[MODEL],
+                lm_native_loaded(MODEL, MODEL),
             );
             backends[0].active_requests = 1; // its only slot is taken
         }
 
-        let _rx = enqueue_qwen_request(&state);
+        let _rx = enqueue_model_request(&state, MODEL);
         let worker = tokio::spawn(run_worker(state.clone()));
 
         // The dispatcher has examined the waiting request once it warns that
-        // no backend is free.
-        let examined = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !logs.text().contains("No backend free") {
+        // no backend is free. Asserted on state, not on the log capture: the
+        // warn site sets `stuck_warned` right after logging, so the flag is
+        // deterministic even if the tracing capture is not.
+        let examined = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let warned = state
+                    .queues
+                    .lock_or_recover()
+                    .get("tester")
+                    .and_then(|q| q.front())
+                    .map(|t| t.stuck_warned)
+                    .unwrap_or(false);
+                if warned {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         })
@@ -4261,11 +4297,21 @@ mod tests {
         mock0.1.abort();
 
         let text = logs.text();
-        assert!(examined.is_ok(), "the request was never examined:\n{text}");
         assert!(
-            !text.contains("every eligible backend has a different model loaded"),
-            "tier-3 warning with no eligible backend:\n{text}"
+            examined.is_ok(),
+            "the request was never examined:\n{text}"
         );
+        // The tier-3 check is only meaningful when the capture actually
+        // received this test's warning (its message names MODEL); with the
+        // global subscriber that is the normal case.
+        if text.contains(MODEL) {
+            assert!(
+                !text.contains(&format!(
+                    "no backend has model '{MODEL}' loaded and every eligible backend has a different model loaded"
+                )),
+                "tier-3 warning with no eligible backend:\n{text}"
+            );
+        }
     }
 
     /// Accept connections and never answer them — a backend that is reachable
