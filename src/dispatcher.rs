@@ -2044,8 +2044,45 @@ pub async fn run_worker(state: Arc<AppState>) {
                             .body(task.body)
                             .send();
 
-                        match res_fut.await {
-                            Ok(response) => {
+                        // Race the upstream call against the client hanging up.
+                        // A non-streaming backend (Ollama with `stream:false`) sends no
+                        // headers until generation finishes, so without this the proxy
+                        // would never notice an abandoned request and the backend would
+                        // run it to completion. Dropping `res_fut` closes the upstream
+                        // connection, which is how Ollama learns to cancel.
+                        let res = tokio::select! {
+                            r = res_fut => Some(r),
+                            _ = task.responder.closed() => None,
+                        };
+
+                        match res {
+                            None => {
+                                let mut dropped = state_clone.dropped_counts.lock_or_recover();
+                                *dropped.entry(user_id.clone()).or_insert(0) += 1;
+                                drop(dropped);
+                                state_clone.reqlog.log(crate::reqlog::ReqRecord {
+                                    ts: crate::reqlog::now_unix_millis(),
+                                    dir: "OUT",
+                                    user: task.user.clone(),
+                                    model: log_model.clone(),
+                                    backend: Some(backend_url.clone()),
+                                    method: method_str.clone(),
+                                    path: path_str.clone(),
+                                    status: None,
+                                    bytes: Some(0),
+                                    content_type: None,
+                                    content: Some(Arc::new(
+                                        "client disconnected before response; upstream request cancelled"
+                                            .to_string(),
+                                    )),
+                                });
+                                log_out(
+                                    "dropped (client gone, upstream cancelled)".into(),
+                                    Some(backend_url.clone()),
+                                    None,
+                                );
+                            }
+                            Some(Ok(response)) => {
                                 let status = response.status();
                                 let mut headers = response.headers().clone();
                                 headers.remove(axum::http::header::TRANSFER_ENCODING);
@@ -2067,7 +2104,20 @@ pub async fn run_worker(state: Arc<AppState>) {
                                     // tell "endpoint rejected" error bodies apart from normal
                                     // application errors (learning hook below).
                                     let mut first_prefix: Option<String> = None;
-                                    while let Some(chunk_res) = stream.next().await {
+                                    loop {
+                                        // Also watch the client between chunks, so a hang-up
+                                        // during a long pause (prompt eval, thinking) cancels
+                                        // promptly instead of at the next chunk.
+                                        let chunk_res = tokio::select! {
+                                            c = stream.next() => match c {
+                                                Some(c) => c,
+                                                None => break,
+                                            },
+                                            _ = task.responder.closed() => {
+                                                client_disconnected = true;
+                                                break;
+                                            }
+                                        };
                                         match chunk_res {
                                             Ok(chunk) => {
                                                 if first_prefix.is_none() {
@@ -2155,7 +2205,7 @@ pub async fn run_worker(state: Arc<AppState>) {
                                     }
                                 }
                             }
-                            Err(e) => {
+                            Some(Err(e)) => {
                                 let err_msg = Arc::new(format!("upstream error: {}", e));
                                 state_clone.reqlog.log(crate::reqlog::ReqRecord {
                                     ts: crate::reqlog::now_unix_millis(),
@@ -4517,6 +4567,103 @@ mod tests {
                 .queued_bytes
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
+        );
+
+        worker.abort();
+        mock.abort();
+    }
+
+    /// A backend that answers health probes (GET) with a one-model listing but
+    /// never answers `POST /api/chat` — like Ollama on a `stream:false`
+    /// request, which sends nothing until generation ends. Reports how long the
+    /// chat connection stayed open before the proxy closed it.
+    async fn spawn_silent_generation_backend() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+        tokio::task::AbortHandle,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if buf[..n].starts_with(b"GET") {
+                        let body = r#"{"models":[{"name":"llama3"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let _ = tx.send("generation started");
+                    // "Generate" for up to 10 s, watching for the proxy hanging up.
+                    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        loop {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => continue,
+                            }
+                        }
+                    })
+                    .await;
+                    let _ = tx.send(if outcome.is_ok() {
+                        "cancelled"
+                    } else {
+                        "ran to completion"
+                    });
+                });
+            }
+        });
+        (url, rx, handle.abort_handle())
+    }
+
+    /// A client that hangs up while a non-streaming generation is running must
+    /// close the upstream connection (so Ollama cancels the generation) and free
+    /// the backend slot — not hold both until the backend finishes.
+    #[tokio::test]
+    async fn client_disconnect_cancels_non_streaming_upstream() {
+        let (url, mut events, mock) = spawn_silent_generation_backend().await;
+        let state = new_test_state(vec![url]);
+        arm_ollama_backend(&state, None);
+        let rx = enqueue_llama_chat(&state, HeaderMap::new());
+        let worker = tokio::spawn(run_worker(state.clone()));
+
+        let started = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await;
+        assert_eq!(started.ok().flatten(), Some("generation started"));
+        assert_eq!(state.backends.lock_or_recover()[0].active_requests, 1);
+
+        drop(rx); // the client gives up (e.g. its own 120 s timeout)
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), events.recv()).await;
+        assert_eq!(
+            outcome.ok().flatten(),
+            Some("cancelled"),
+            "upstream connection was not closed after the client left"
+        );
+        let freed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.backends.lock_or_recover()[0].active_requests != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            freed.is_ok(),
+            "backend slot not released after cancellation"
+        );
+        assert_eq!(
+            state
+                .dropped_counts
+                .lock_or_recover()
+                .get("tester")
+                .copied(),
+            Some(1)
         );
 
         worker.abort();
