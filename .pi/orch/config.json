@@ -1,0 +1,8 @@
+{
+  "roles": {
+    "worker": {
+      "provider": "chd-gateway",
+      "model": "glm-5.3-flash-think"
+    }
+  }
+}

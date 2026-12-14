@@ -88,6 +88,11 @@ pub struct Settings {
     /// one oversized body can never deadlock the proxy against itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_queued_bytes: Option<u64>,
+    /// Base cooldown, in seconds, for a backend after a failed inference
+    /// call (5xx or transport error). It doubles with each failure in a row,
+    /// capped at 12x (default 5 s, so at most 60 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_cooldown_secs: Option<u64>,
 }
 
 /// One backend entry from the `backends:` list.
@@ -198,8 +203,7 @@ fn is_one(v: &u32) -> bool {
 /// user-facing display (missing file, invalid YAML, etc.). Validates that
 /// keep-alive values are `-1` (keep loaded indefinitely) or non-negative.
 pub fn load_config(path: &str) -> Result<AppConfig, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {}", path, e))?;
+    let content = fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {}", path, e))?;
     let cfg: AppConfig =
         serde_yaml::from_str(&content).map_err(|e| format!("invalid YAML in '{}': {}", path, e))?;
 
@@ -378,10 +382,12 @@ models:
         let yaml = "models:\n  - name: llama3\n    keep_alive: -5\n";
         let tmp = std::env::temp_dir().join("ollamamq_test_ka_bad.yaml");
         std::fs::write(&tmp, yaml).unwrap();
-        assert!(load_config(tmp.to_str().unwrap())
-            .err()
-            .unwrap()
-            .contains("-5"));
+        assert!(
+            load_config(tmp.to_str().unwrap())
+                .err()
+                .unwrap()
+                .contains("-5")
+        );
     }
 
     #[test]

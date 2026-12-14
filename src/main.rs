@@ -39,12 +39,7 @@ struct Args {
 
     /// Backend server URLs (e.g., Ollama, LM Studio) — comma-separated list.
     /// Overrides appconf.yaml `backends`.
-    #[arg(
-        short,
-        long,
-        value_delimiter = ',',
-        alias = "ollama-urls"
-    )]
+    #[arg(short, long, value_delimiter = ',', alias = "ollama-urls")]
     backend_urls: Option<Vec<String>>,
 
     /// Request timeout in seconds (overrides appconf.yaml `settings.timeout`)
@@ -185,23 +180,27 @@ async fn main() {
     // Default the global per-backend cap to the highest configured per-model
     // concurrency so `max_concurrent_requests: N` isn't silently capped at 1
     // when `settings.max_concurrent_per_backend` is omitted.
-    let max_concurrent_per_backend = file_cfg
-        .settings
-        .max_concurrent_per_backend
-        .unwrap_or_else(|| {
-            file_cfg
-                .models
-                .iter()
-                .map(|m| m.max_concurrent_requests)
-                .max()
-                .unwrap_or(1)
-        });
+    let max_concurrent_per_backend =
+        file_cfg
+            .settings
+            .max_concurrent_per_backend
+            .unwrap_or_else(|| {
+                file_cfg
+                    .models
+                    .iter()
+                    .map(|m| m.max_concurrent_requests)
+                    .max()
+                    .unwrap_or(1)
+            });
     let request_log_path = file_cfg
         .settings
         .request_log_path
         .clone()
         .unwrap_or_else(|| "ollamamq-requests.jsonl".to_string());
-    let request_log_max_bytes = file_cfg.settings.request_log_max_bytes.unwrap_or(10 * 1024 * 1024);
+    let request_log_max_bytes = file_cfg
+        .settings
+        .request_log_max_bytes
+        .unwrap_or(10 * 1024 * 1024);
     let request_log_max_files = file_cfg.settings.request_log_max_files.unwrap_or(5);
     let log_content_limit = file_cfg
         .settings
@@ -311,6 +310,12 @@ async fn main() {
     // probe round running first would classify it `???` and leave it there for
     // a whole tick.
     state.apply_backend_kinds(&backend_kinds);
+    if let Some(secs) = file_cfg.settings.backend_cooldown_secs {
+        state.backend_cooldown_ms.store(
+            secs.saturating_mul(1000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 
     let worker_state = state.clone();
     tokio::spawn(async move {

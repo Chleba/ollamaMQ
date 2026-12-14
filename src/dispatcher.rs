@@ -1,10 +1,10 @@
+use crate::lock::LockExt;
 use axum::{
     body::{Body, Bytes},
     extract::{ConnectInfo, State},
     http::{HeaderMap, Method, StatusCode},
     response::IntoResponse,
 };
-use crate::lock::LockExt;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -76,6 +76,9 @@ pub struct Task {
     /// When the request was queued; used to fail fast (503) when no backend
     /// can ever serve it instead of letting the client hang forever.
     pub queued_at: std::time::Instant,
+    /// How many times this request went back to the queue after its backend
+    /// failed (connection error or 5xx). Bounded by [`MAX_REQUEUES`].
+    pub requeues: u8,
 }
 
 /// Which API flavours a backend speaks — and, on the route side of the
@@ -108,8 +111,7 @@ impl ApiSet {
     pub const ALL: ApiSet = ApiSet(1 << 0 | 1 << 1 | 1 << 2);
 
     /// One entry per bit, in `members()` order.
-    const FAMILIES: [ApiFamily; 3] =
-        [ApiFamily::Ollama, ApiFamily::OpenAi, ApiFamily::SystemOne];
+    const FAMILIES: [ApiFamily; 3] = [ApiFamily::Ollama, ApiFamily::OpenAi, ApiFamily::SystemOne];
 
     /// Short labels for the dashboard and log lines, indexed by bit pattern.
     const NAMES: [&'static str; 8] = [
@@ -149,7 +151,9 @@ impl ApiSet {
 
     /// The families in this set, in declaration order.
     pub fn members(self) -> impl Iterator<Item = ApiFamily> {
-        Self::FAMILIES.into_iter().filter(move |f| self.contains(*f))
+        Self::FAMILIES
+            .into_iter()
+            .filter(move |f| self.contains(*f))
     }
 
     /// The one family in this set, or `None` when it holds none or several.
@@ -644,6 +648,11 @@ pub struct BackendStatus {
     /// no listing endpoint); for backends that can, the union is a no-op in
     /// practice because the declared names are also the discovered ones.
     pub declared_models: Vec<String>,
+    /// While `Some(t)` and `t` is in the future, the backend is cooling down
+    /// after a failed inference call and takes no new inference requests.
+    pub down_until: Option<std::time::Instant>,
+    /// Consecutive failed inference calls; each one doubles the cooldown.
+    pub fail_streak: u32,
 }
 
 pub struct AppState {
@@ -709,6 +718,9 @@ pub struct AppState {
     /// gigabytes to pile up; this bounds it in bytes. Read and updated only
     /// under the `queues` lock, so the checks are atomic with the push/pop.
     pub queued_bytes: std::sync::atomic::AtomicU64,
+    /// Base cooldown, in milliseconds, after a backend fails an inference
+    /// call (`settings.backend_cooldown_secs`, default 5 s).
+    pub backend_cooldown_ms: std::sync::atomic::AtomicU64,
 }
 
 /// One line of the TUI Logs panel: a request entering ("IN") or leaving
@@ -732,6 +744,55 @@ pub struct LogEvent {
 
 /// Half-life of a user's fair-share score: load older than this counts half
 /// as much when deciding whose turn it is.
+/// Default base cooldown after a failed inference call.
+pub const DEFAULT_BACKEND_COOLDOWN_MS: u64 = 5_000;
+/// A request goes back to the queue at most this many times after a backend
+/// failure; the next failure is answered to the client.
+pub const MAX_REQUEUES: u8 = 2;
+
+/// Inference routes. A 5xx or a transport error on one of them counts against
+/// the backend, and the request may go back to the queue.
+fn is_inference_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/chat"
+            | "/api/generate"
+            | "/api/embed"
+            | "/api/embeddings"
+            | "/v1/chat/completions"
+            | "/v1/completions"
+            | "/v1/embeddings"
+    )
+}
+
+/// True while the backend is cooling down after a failed inference call.
+fn backend_cooling(b: &BackendStatus, now: std::time::Instant) -> bool {
+    b.down_until.is_some_and(|t| now < t)
+}
+
+/// Record a failed inference call: the cooldown doubles with each failure in
+/// a row (base, 2x, 4x, 8x), capped at 12x the base (60 s at the default).
+fn mark_backend_failed(
+    b: &mut BackendStatus,
+    base_ms: u64,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    b.fail_streak = b.fail_streak.saturating_add(1);
+    let factor = 1u64 << (b.fail_streak - 1).min(4);
+    let ms = base_ms
+        .saturating_mul(factor)
+        .min(base_ms.saturating_mul(12));
+    let cooldown = std::time::Duration::from_millis(ms);
+    b.down_until = Some(now + cooldown);
+    cooldown
+}
+
+/// A served inference call ends the failure streak.
+fn mark_backend_ok(b: &mut BackendStatus) {
+    b.fail_streak = 0;
+    b.down_until = None;
+}
+
 const FAIR_SHARE_HALF_LIFE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Recent scheduling load for one user, as an exponentially decaying score.
@@ -852,6 +913,8 @@ impl AppState {
                 family_fail_counts: HashMap::new(),
                 forced_api: ApiSet::EMPTY,
                 declared_models: declared.get(i).cloned().unwrap_or_default(),
+                down_until: None,
+                fail_streak: 0,
             })
             .collect();
 
@@ -891,6 +954,7 @@ impl AppState {
             log_content_limit,
             max_queued_bytes,
             queued_bytes: std::sync::atomic::AtomicU64::new(0),
+            backend_cooldown_ms: std::sync::atomic::AtomicU64::new(DEFAULT_BACKEND_COOLDOWN_MS),
         }
     }
 
@@ -1266,8 +1330,7 @@ fn apply_family_learning(state: &AppState, backend_idx: usize, route: ApiSet, re
                 count
             );
         }
-    } else if b.family_fail_counts.remove(&family).is_some()
-        || b.rejected_families.remove(&family)
+    } else if b.family_fail_counts.remove(&family).is_some() || b.rejected_families.remove(&family)
     {
         debug!(
             "Backend {} serves {}-family requests again; cleared rejection memory",
@@ -1428,6 +1491,9 @@ async fn health_check_round(
             b.known_bad_endpoints.clear();
             b.rejected_families.clear();
             b.family_fail_counts.clear();
+            // A restarted backend starts without cooldown.
+            b.down_until = None;
+            b.fail_streak = 0;
         }
 
         let newly_bad: Vec<String> = probe
@@ -1459,7 +1525,11 @@ async fn health_check_round(
             info!("Backend {} status changed to: OFFLINE", url);
         }
         if b.api_type != was_api_type {
-            info!("Backend {} API type detected: {}", url, b.api_type.display());
+            info!(
+                "Backend {} API type detected: {}",
+                url,
+                b.api_type.display()
+            );
         }
         for e in &newly_bad {
             info!(
@@ -1522,8 +1592,12 @@ pub async fn run_worker(state: Arc<AppState>) {
             let mut queues = state.queues.lock_or_recover();
             // Backends with a model control op (load/unload) in flight are treated as
             // busy: loading a new model can evict whatever is currently running.
-            let control_busy: HashSet<usize> =
-                state.control_ops.lock_or_recover().keys().copied().collect();
+            let control_busy: HashSet<usize> = state
+                .control_ops
+                .lock_or_recover()
+                .keys()
+                .copied()
+                .collect();
             // Model pins for every queued task, computed BEFORE taking the
             // backends lock (the model_config lock must not nest under it —
             // config reloads run concurrently). A pin restricts a model's
@@ -1531,12 +1605,14 @@ pub async fn run_worker(state: Arc<AppState>) {
             let task_pins: HashMap<(String, usize), Vec<String>> = queues
                 .iter()
                 .flat_map(|(user, q)| {
-                    q.iter().enumerate().filter_map(|(pos, t)| match &t.requested_model {
-                        Some(model) => {
-                            model_pin_for(model, &configs).map(|pin| ((user.clone(), pos), pin))
-                        }
-                        None => None,
-                    })
+                    q.iter()
+                        .enumerate()
+                        .filter_map(|(pos, t)| match &t.requested_model {
+                            Some(model) => {
+                                model_pin_for(model, &configs).map(|pin| ((user.clone(), pos), pin))
+                            }
+                            None => None,
+                        })
                 })
                 .collect();
             let mut backends = state.backends.lock_or_recover();
@@ -1607,6 +1683,7 @@ pub async fn run_worker(state: Arc<AppState>) {
                 }
 
                 let limits = state.model_limits.lock_or_recover();
+                let sel_now = std::time::Instant::now();
 
                 // Try users in candidate order. Within a user's queue, pick
                 // the FIRST routable task (not just the front) so an
@@ -1622,8 +1699,7 @@ pub async fn run_worker(state: Arc<AppState>) {
                             Some(t) => t,
                             None => continue,
                         };
-                        let route_families =
-                            families_for_route(&task_ref.method, &task_ref.path);
+                        let route_families = families_for_route(&task_ref.method, &task_ref.path);
                         // Metadata reads are cheap and don't use the model
                         // runner: they ignore backend capacity and in-flight
                         // control ops, and are not accounted against either.
@@ -1642,8 +1718,10 @@ pub async fn run_worker(state: Arc<AppState>) {
                         // cap + per-model limit), and support the required API + Model.
                         // `limits` is taken once per selection round, above —
                         // it used to be locked and dropped for every task examined.
-                        let model_key =
-                            task_ref.requested_model.as_deref().map(model_concurrency_key);
+                        let model_key = task_ref
+                            .requested_model
+                            .as_deref()
+                            .map(model_concurrency_key);
                         let model_limit = match &model_key {
                             Some(k) => limits.get(k).copied().unwrap_or(1),
                             None => 0, // unused for model-less requests
@@ -1660,6 +1738,13 @@ pub async fn run_worker(state: Arc<AppState>) {
                                         state.max_concurrent_per_backend,
                                     );
                                 let no_op = metadata || !control_busy.contains(i);
+                                // A backend cooling down after a failed
+                                // call takes no new work (metadata excepted).
+                                let cooling = !metadata && backend_cooling(b, sel_now);
+                                if cooling {
+                                    debug!("Backend {} rejected: cooling down", b.url);
+                                    return false;
+                                }
                                 if !online || !free || !no_op {
                                     debug!(
                                         "Backend {} rejected: online={}, active={}/{}, control_op={}",
@@ -1722,7 +1807,11 @@ pub async fn run_worker(state: Arc<AppState>) {
                         //            start; loading the requested model evicts nothing);
                         //   tier 3 — last resort: the backend has a DIFFERENT model loaded; on-demand
                         //            loading would evict it (slow, and may fail).
-                        let eligible_indices = if let Some(ref model) = task_ref.requested_model {
+                        // No eligible backend (all busy, offline or cooling): there is
+                        // nothing to tier, and the request waits below.
+                        let eligible_indices = if eligible_indices.is_empty() {
+                            eligible_indices
+                        } else if let Some(ref model) = task_ref.requested_model {
                             let tier1: Vec<usize> = eligible_indices
                                 .iter()
                                 .cloned()
@@ -1783,22 +1872,15 @@ pub async fn run_worker(state: Arc<AppState>) {
                                         Some(model) => {
                                             model_routable(model, &b.available_models)
                                                 && pin.as_ref().is_none_or(|pins| {
-                                                    pins.iter()
-                                                        .any(|p| pin_url_matches(p, &b.url))
+                                                    pins.iter().any(|p| pin_url_matches(p, &b.url))
                                                 })
                                         }
                                         None => true,
                                     }
                             });
 
-                            if !satisfiable
-                                && task_ref.queued_at.elapsed() >= state.stuck_timeout
-                            {
-                                let dropped = queues
-                                    .get_mut(user_id)
-                                    .unwrap()
-                                    .remove(pos)
-                                    .unwrap();
+                            if !satisfiable && task_ref.queued_at.elapsed() >= state.stuck_timeout {
+                                let dropped = queues.get_mut(user_id).unwrap().remove(pos).unwrap();
                                 release_queued_bytes(&state, dropped.body.len() as u64);
                                 state
                                     .global_counter
@@ -1981,25 +2063,29 @@ pub async fn run_worker(state: Arc<AppState>) {
                 tokio::spawn(async move {
                     let log_model = task.requested_model.clone();
                     let route_families = families_for_route(&task.method, &task.path);
-                    let log_out = |info: String,
-                                   backend: Option<String>,
-                                   content: Option<Arc<String>>| {
-                        state_clone.log_event(LogEvent {
-                            at: std::time::SystemTime::now(),
-                            dir: "OUT",
-                            user: user_id.clone(),
-                            model: log_model.clone(),
-                            backend,
-                            info,
-                            content,
-                        });
-                    };
+                    let log_out =
+                        |info: String, backend: Option<String>, content: Option<Arc<String>>| {
+                            state_clone.log_event(LogEvent {
+                                at: std::time::SystemTime::now(),
+                                dir: "OUT",
+                                user: user_id.clone(),
+                                model: log_model.clone(),
+                                backend,
+                                info,
+                                content,
+                            });
+                        };
 
                     // Set only when a response was delivered to the client in
                     // full; `processed_count` used to be bumped on every exit
                     // path, so the TUI counted blocked, abandoned and errored
                     // requests as throughput.
                     let mut delivered = false;
+                    // Backend health bookkeeping and requeue decision.
+                    let inference = !metadata && is_inference_path(&task.path);
+                    let mut host_failed = false;
+                    let mut host_ok = false;
+                    let mut requeue_now = false;
 
                     let is_blocked = {
                         let user_ips = state_clone.user_ips.lock_or_recover();
@@ -2039,9 +2125,9 @@ pub async fn run_worker(state: Arc<AppState>) {
                         attach_backend_token(&mut headers, backend_token.as_deref());
 
                         let res_fut = client_clone
-                            .request(task.method, &url)
+                            .request(task.method.clone(), &url)
                             .headers(headers)
-                            .body(task.body)
+                            .body(task.body.clone())
                             .send();
 
                         // Race the upstream call against the client hanging up.
@@ -2050,37 +2136,81 @@ pub async fn run_worker(state: Arc<AppState>) {
                         // would never notice an abandoned request and the backend would
                         // run it to completion. Dropping `res_fut` closes the upstream
                         // connection, which is how Ollama learns to cancel.
+                        let mut client_gone = false;
                         let res = tokio::select! {
-                            r = res_fut => Some(r),
-                            _ = task.responder.closed() => None,
+                            r = res_fut => {
+                                let outcome = r;
+                                // A 5xx or a transport error (not a timeout: a slow
+                                // call is not a dead host) counts against the backend.
+                                // The request goes back to the queue instead of failing,
+                                // up to MAX_REQUEUES times, while the client still waits.
+                                host_failed = inference
+                                    && match &outcome {
+                                        Ok(r) => r.status().is_server_error(),
+                                        Err(e) => !e.is_timeout(),
+                                    };
+                                host_ok = inference
+                                    && matches!(&outcome, Ok(r) if !r.status().is_server_error());
+                                requeue_now = host_failed
+                                    && task.requeues < MAX_REQUEUES
+                                    && !task.responder.is_closed();
+                                if requeue_now {
+                                    let why = match &outcome {
+                                        Ok(r) => format!("status {}", r.status().as_u16()),
+                                        Err(e) => format!("error: {}", e),
+                                    };
+                                    warn!(
+                                        "Backend {} failed {} {} for user {} ({}); requeued ({}/{})",
+                                        backend_url,
+                                        method_str,
+                                        path_str,
+                                        user_id,
+                                        why,
+                                        task.requeues + 1,
+                                        MAX_REQUEUES
+                                    );
+                                    log_out(
+                                        format!("requeued after backend failure ({})", why),
+                                        Some(backend_url.clone()),
+                                        None,
+                                    );
+                                }
+                                if requeue_now { None } else { Some(outcome) }
+                            }
+                            _ = task.responder.closed() => {
+                                client_gone = true;
+                                None
+                            }
                         };
 
                         match res {
                             None => {
-                                let mut dropped = state_clone.dropped_counts.lock_or_recover();
-                                *dropped.entry(user_id.clone()).or_insert(0) += 1;
-                                drop(dropped);
-                                state_clone.reqlog.log(crate::reqlog::ReqRecord {
-                                    ts: crate::reqlog::now_unix_millis(),
-                                    dir: "OUT",
-                                    user: task.user.clone(),
-                                    model: log_model.clone(),
-                                    backend: Some(backend_url.clone()),
-                                    method: method_str.clone(),
-                                    path: path_str.clone(),
-                                    status: None,
-                                    bytes: Some(0),
-                                    content_type: None,
-                                    content: Some(Arc::new(
-                                        "client disconnected before response; upstream request cancelled"
-                                            .to_string(),
-                                    )),
-                                });
-                                log_out(
-                                    "dropped (client gone, upstream cancelled)".into(),
-                                    Some(backend_url.clone()),
-                                    None,
-                                );
+                                if client_gone {
+                                    let mut dropped = state_clone.dropped_counts.lock_or_recover();
+                                    *dropped.entry(user_id.clone()).or_insert(0) += 1;
+                                    drop(dropped);
+                                    state_clone.reqlog.log(crate::reqlog::ReqRecord {
+                                        ts: crate::reqlog::now_unix_millis(),
+                                        dir: "OUT",
+                                        user: task.user.clone(),
+                                        model: log_model.clone(),
+                                        backend: Some(backend_url.clone()),
+                                        method: method_str.clone(),
+                                        path: path_str.clone(),
+                                        status: None,
+                                        bytes: Some(0),
+                                        content_type: None,
+                                        content: Some(Arc::new(
+                                            "client disconnected before response; upstream request cancelled"
+                                                .to_string(),
+                                        )),
+                                    });
+                                    log_out(
+                                        "dropped (client gone, upstream cancelled)".into(),
+                                        Some(backend_url.clone()),
+                                        None,
+                                    );
+                                }
                             }
                             Some(Ok(response)) => {
                                 let status = response.status();
@@ -2188,7 +2318,10 @@ pub async fn run_worker(state: Arc<AppState>) {
                                         log_out(
                                             format!(
                                                 "{} {} -> {} resp={}B",
-                                                method_str, path_str, status.as_u16(), total_bytes
+                                                method_str,
+                                                path_str,
+                                                status.as_u16(),
+                                                total_bytes
                                             ),
                                             Some(backend_url.clone()),
                                             Some(content_str),
@@ -2264,6 +2397,35 @@ pub async fn run_worker(state: Arc<AppState>) {
                         if delivered {
                             b.processed_count += 1;
                         }
+                        if host_failed {
+                            let base = state_clone
+                                .backend_cooldown_ms
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let cooldown = mark_backend_failed(b, base, std::time::Instant::now());
+                            warn!(
+                                "Backend {} cooling down for {} ms (failure {} in a row)",
+                                b.url,
+                                cooldown.as_millis(),
+                                b.fail_streak
+                            );
+                        } else if host_ok {
+                            mark_backend_ok(b);
+                        }
+                    }
+                    if requeue_now {
+                        let mut task = task;
+                        task.requeues += 1;
+                        state_clone.queued_bytes.fetch_add(
+                            task.body.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        state_clone
+                            .queues
+                            .lock_or_recover()
+                            .entry(user_id.clone())
+                            .or_default()
+                            .push_front(task);
+                        state_clone.notify.notify_one();
                     }
                     state_clone.backend_freed.notify_one();
                 });
@@ -2382,6 +2544,7 @@ pub async fn proxy_handler(
         requested_model: requested_model.clone(),
         stuck_warned: false,
         queued_at: std::time::Instant::now(),
+        requeues: 0,
     };
 
     {
@@ -2572,7 +2735,10 @@ mod tests {
         );
         assert_eq!(parse(&big).as_deref(), Some("qwen3"));
         // Field order must not matter either.
-        assert_eq!(parse(r#"{"model":"a","options":{"num_ctx":8}}"#).as_deref(), Some("a"));
+        assert_eq!(
+            parse(r#"{"model":"a","options":{"num_ctx":8}}"#).as_deref(),
+            Some("a")
+        );
 
         // Leading whitespace is fine.
         assert_eq!(parse("  \n\t{\"model\":\"b\"}").as_deref(), Some("b"));
@@ -2601,7 +2767,10 @@ mod tests {
     #[test]
     fn normalized_matching_strips_owner_and_quant() {
         // Client asks "qwen3.8-27b"; server lists publisher/quant variants of it.
-        assert!(model_routable("qwen3.8-27b", &set(&["unsloth/qwen3.8-27b@q8_0"])));
+        assert!(model_routable(
+            "qwen3.8-27b",
+            &set(&["unsloth/qwen3.8-27b@q8_0"])
+        ));
         assert!(model_routable("qwen3.8-27b", &set(&["qwen/qwen3.8-27b"])));
         // Quant suffixes on either side are normalized away (same model family).
         assert!(model_routable(
@@ -2640,8 +2809,14 @@ mod tests {
     fn bare_names_match_across_publishers() {
         // "llama3" reaches meta-llama/llama3:latest (publisher stripped), but a
         // different base name does not match on prefix alone.
-        assert!(model_routable("llama3", &set(&["meta-llama/llama3:latest"])));
-        assert!(!model_routable("llama3", &set(&["meta-llama/llama3.1:latest"])));
+        assert!(model_routable(
+            "llama3",
+            &set(&["meta-llama/llama3:latest"])
+        ));
+        assert!(!model_routable(
+            "llama3",
+            &set(&["meta-llama/llama3.1:latest"])
+        ));
     }
 
     fn backend_with(api_type: BackendApiType, rejected: &[ApiFamily]) -> BackendStatus {
@@ -2665,6 +2840,8 @@ mod tests {
             family_fail_counts: HashMap::new(),
             forced_api: BackendApiType::EMPTY,
             declared_models: Vec::new(),
+            down_until: None,
+            fail_streak: 0,
         }
     }
 
@@ -2747,7 +2924,10 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "boom"
         ));
-        assert!(!is_endpoint_rejection(StatusCode::OK, r#"{"message":"ok"}"#));
+        assert!(!is_endpoint_rejection(
+            StatusCode::OK,
+            r#"{"message":"ok"}"#
+        ));
 
         // A body prefix truncated mid-JSON is NOT evidence either way: real
         // rejections are short and parse whole. This is the first 512 bytes of
@@ -2758,7 +2938,10 @@ mod tests {
         let complete = r#"{"model":"llama3","response":"use the POST method on that endpoint"}"#;
         assert!(!is_endpoint_rejection(StatusCode::OK, complete));
         // A non-string error field is not a message to match on.
-        assert!(!is_endpoint_rejection(StatusCode::OK, r#"{"error":{"code":42}}"#));
+        assert!(!is_endpoint_rejection(
+            StatusCode::OK,
+            r#"{"error":{"code":42}}"#
+        ));
     }
 
     #[test]
@@ -3199,17 +3382,21 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         {
             let mut queues = state.queues.lock_or_recover();
-            queues.entry("tester".to_string()).or_default().push_back(Task {
-                method: Method::POST,
-                user: "127.0.0.1:41000".to_string(),
-                path: "/api/chat".into(),
-                headers: HeaderMap::new(),
-                body: Bytes::from(r#"{"model":"no-such-model-xyz","messages":[]}"#),
-                responder: tx,
-                requested_model: Some("no-such-model-xyz".to_string()),
-                stuck_warned: false,
-                queued_at: std::time::Instant::now(),
-            });
+            queues
+                .entry("tester".to_string())
+                .or_default()
+                .push_back(Task {
+                    method: Method::POST,
+                    user: "127.0.0.1:41000".to_string(),
+                    path: "/api/chat".into(),
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(r#"{"model":"no-such-model-xyz","messages":[]}"#),
+                    responder: tx,
+                    requested_model: Some("no-such-model-xyz".to_string()),
+                    stuck_warned: false,
+                    queued_at: std::time::Instant::now(),
+                    requeues: 0,
+                });
         }
 
         // Enqueued before the worker starts: its first scan pass sees it.
@@ -3301,6 +3488,7 @@ mod tests {
                 requested_model: Some("llama3".to_string()),
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
         rx
     }
@@ -3334,7 +3522,10 @@ mod tests {
         worker.abort();
 
         let calls = calls.lock_or_recover().clone();
-        let chat: Vec<_> = calls.into_iter().filter(|(p, _, _)| p == "/api/chat").collect();
+        let chat: Vec<_> = calls
+            .into_iter()
+            .filter(|(p, _, _)| p == "/api/chat")
+            .collect();
         assert_eq!(chat.len(), 1);
         assert_eq!(chat[0].1.as_deref(), Some("Bearer sekrit"));
         assert_eq!(chat[0].2.as_deref(), None);
@@ -3370,7 +3561,10 @@ mod tests {
         worker.abort();
 
         let calls = calls.lock_or_recover().clone();
-        let chat: Vec<_> = calls.into_iter().filter(|(p, _, _)| p == "/api/chat").collect();
+        let chat: Vec<_> = calls
+            .into_iter()
+            .filter(|(p, _, _)| p == "/api/chat")
+            .collect();
         assert_eq!(chat.len(), 1);
         assert_eq!(chat[0].1.as_deref(), Some("Bearer sekrit"));
         assert_eq!(chat[0].2.as_deref(), None);
@@ -3405,7 +3599,10 @@ mod tests {
         worker.abort();
 
         let calls = calls.lock_or_recover().clone();
-        let chat: Vec<_> = calls.into_iter().filter(|(p, _, _)| p == "/api/chat").collect();
+        let chat: Vec<_> = calls
+            .into_iter()
+            .filter(|(p, _, _)| p == "/api/chat")
+            .collect();
         assert_eq!(chat.len(), 1);
         assert_eq!(chat[0].1.as_deref(), Some("Bearer client-key"));
         assert_eq!(chat[0].2.as_deref(), Some("client-api-key"));
@@ -3526,8 +3723,7 @@ mod tests {
     /// LM Studio backend scenario shared by the tier tests: ovisocr2 loaded,
     /// qwen listed but not loaded (probe answers that reproduce exactly this
     /// state, loaded_state_known = true).
-    const OVISOCR2_V1_MODELS: &str =
-        r#"{"data":[{"id":"qwen3.8-27b"},{"id":"ovisocr2@q4_k_m"}]}"#;
+    const OVISOCR2_V1_MODELS: &str = r#"{"data":[{"id":"qwen3.8-27b"},{"id":"ovisocr2@q4_k_m"}]}"#;
     const OVISOCR2_NATIVE: &str = r#"{"models":[{"key":"ovisocr2@q4_k_m","display_name":"OvisOCR2","loaded_instances":[{"id":"ovisocr2@q4_k_m"}]}]}"#;
     /// OpenAI-style list for the second backend in each scenario.
     const QWEN_V1_MODELS: &str = r#"{"data":[{"id":"qwen3.8-27b"}]}"#;
@@ -3607,6 +3803,7 @@ mod tests {
                 requested_model: Some("qwen3.8-27b".to_string()),
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
         rx
     }
@@ -3866,6 +4063,78 @@ mod tests {
         mock0.1.abort();
     }
 
+    /// Captured log output of the current thread (`tokio::test` runs the
+    /// worker on the test thread), for asserting on warnings.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock_or_recover().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock_or_recover()).into_owned()
+        }
+    }
+
+    /// Every backend busy: the eligible set is empty and the request waits
+    /// for a free slot. That is not tier 3 (nothing is about to be evicted),
+    /// so the tier-3 eviction warning must not fire. It used to fire on every
+    /// dispatch pass while a queue waited, ~7,500 times in one busy night.
+    #[tokio::test]
+    async fn busy_backends_do_not_log_the_tier3_eviction_warning() {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let mock0 = spawn_mock_backend(QWEN_V1_MODELS, None).await;
+        let state = new_test_state(vec![mock0.0.clone()]);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            lmstudio_backend_state(
+                &mut backends[0],
+                &["qwen3.8-27b"],
+                &["qwen3.8-27b"],
+                lm_native_loaded("qwen3.8-27b", "Qwen"),
+            );
+            backends[0].active_requests = 1; // its only slot is taken
+        }
+
+        let _rx = enqueue_qwen_request(&state);
+        let worker = tokio::spawn(run_worker(state.clone()));
+
+        // The dispatcher has examined the waiting request once it warns that
+        // no backend is free.
+        let examined = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !logs.text().contains("No backend free") {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        worker.abort();
+        mock0.1.abort();
+
+        let text = logs.text();
+        assert!(examined.is_ok(), "the request was never examined:\n{text}");
+        assert!(
+            !text.contains("every eligible backend has a different model loaded"),
+            "tier-3 warning with no eligible backend:\n{text}"
+        );
+    }
+
     /// Accept connections and never answer them — a backend that is reachable
     /// but black-holed, the case a probe must not wait out at the inference
     /// timeout. Returns (url, abort handle of the accept loop).
@@ -3958,6 +4227,7 @@ mod tests {
                     requested_model: None,
                     stuck_warned: false,
                     queued_at: std::time::Instant::now(),
+                    requeues: 0,
                 });
             }
         }
@@ -3982,7 +4252,11 @@ mod tests {
             MAX_QUEUED_PER_USER
         );
         assert_eq!(
-            state.dropped_counts.lock_or_recover().get("tester").copied(),
+            state
+                .dropped_counts
+                .lock_or_recover()
+                .get("tester")
+                .copied(),
             Some(1)
         );
         drop(keep_alive);
@@ -4024,7 +4298,11 @@ mod tests {
             "a refused request must not consume budget"
         );
         assert_eq!(
-            state.dropped_counts.lock_or_recover().get("tester").copied(),
+            state
+                .dropped_counts
+                .lock_or_recover()
+                .get("tester")
+                .copied(),
             Some(1)
         );
 
@@ -4036,8 +4314,7 @@ mod tests {
             .queued_bytes
             .store(0, std::sync::atomic::Ordering::Relaxed);
         let admitted =
-            tokio::time::timeout(std::time::Duration::from_millis(300), call(&[b'y'; 4_000]))
-                .await;
+            tokio::time::timeout(std::time::Duration::from_millis(300), call(&[b'y'; 4_000])).await;
         assert!(
             admitted.is_err(),
             "an oversized body on an empty queue must be admitted, not refused"
@@ -4105,6 +4382,7 @@ mod tests {
                     requested_model: None,
                     stuck_warned: false,
                     queued_at: now,
+                    requeues: 0,
                 });
         }
 
@@ -4118,7 +4396,12 @@ mod tests {
             "a user with a queued request must never be dropped"
         );
         // The stale user's other bookkeeping goes with them...
-        assert!(!state.processed_counts.lock_or_recover().contains_key("stale"));
+        assert!(
+            !state
+                .processed_counts
+                .lock_or_recover()
+                .contains_key("stale")
+        );
         assert!(!state.user_ips.lock_or_recover().contains_key("stale"));
         // ...and the waiting user's request is still queued.
         assert_eq!(state.queues.lock_or_recover()["waiting"].len(), 1);
@@ -4491,6 +4774,7 @@ mod tests {
                 requested_model: None,
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
 
         let worker = tokio::spawn(run_worker(state.clone()));
@@ -4747,6 +5031,7 @@ mod tests {
                 requested_model: Some(model.to_string()),
                 stuck_warned: false,
                 queued_at: std::time::Instant::now(),
+                requeues: 0,
             });
         rx
     }
@@ -4907,9 +5192,7 @@ mod tests {
         // Substring pin: A's URL without the scheme (B is a different port).
         let pin_url = mock0.0.trim_start_matches("http://").to_string();
         assert!(
-            !pin_url.is_empty()
-                && pin_url != mock0.0
-                && !mock1.0.contains(&pin_url),
+            !pin_url.is_empty() && pin_url != mock0.0 && !mock1.0.contains(&pin_url),
             "pin must be a proper substring of A's URL only: pin={} a={} b={}",
             pin_url,
             mock0.0,
@@ -5074,5 +5357,274 @@ mod tests {
 
         worker.abort();
         mock1.1.abort();
+    }
+}
+
+/// Tests for the backend cooldown and the requeue of a request whose
+/// backend failed. They start real local HTTP backends, so they live apart
+/// from the `tests` module.
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+
+    type Script = Arc<dyn Fn(usize) -> (u16, u64) + Send + Sync>;
+
+    fn cooldown_state(urls: Vec<String>) -> Arc<AppState> {
+        Arc::new(AppState::new(
+            urls.into_iter().map(|u| (u, None)).collect(),
+            5,     // request timeout
+            86400, // load keep alive
+            30,    // stuck_timeout
+            1,     // max concurrent per backend
+            "appconf.yaml".into(),
+            Vec::new(),
+            crate::reqlog::RequestLogger::disabled(),
+            65_536,
+            512 * 1024 * 1024,
+        ))
+    }
+
+    /// Mark every backend as an online Ollama that lists `llama3`.
+    fn arm_all(state: &Arc<AppState>) {
+        for b in state.backends.lock_or_recover().iter_mut() {
+            b.is_online = true;
+            b.api_type = BackendApiType::Ollama;
+            b.available_models = Arc::new(["llama3".to_string()].into_iter().collect());
+        }
+    }
+
+    fn enqueue(state: &Arc<AppState>, user: &str) -> mpsc::Receiver<ResponsePart> {
+        let (tx, rx) = mpsc::channel(32);
+        let body = Bytes::from(r#"{"model":"llama3","messages":[]}"#);
+        state.queued_bytes.fetch_add(body.len() as u64, SeqCst);
+        state
+            .queues
+            .lock_or_recover()
+            .entry(user.to_string())
+            .or_default()
+            .push_back(Task {
+                method: Method::POST,
+                user: "127.0.0.1:41000".to_string(),
+                path: "/api/chat".into(),
+                headers: HeaderMap::new(),
+                body,
+                responder: tx,
+                requested_model: Some("llama3".to_string()),
+                stuck_warned: false,
+                queued_at: std::time::Instant::now(),
+                requeues: 0,
+            });
+        rx
+    }
+
+    /// First part the client receives: `Some(status)`, or `None` when the
+    /// proxy reported a transport error instead of a status.
+    async fn first_status(rx: &mut mpsc::Receiver<ResponsePart>) -> Option<u16> {
+        let part = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("no response within 15 s")
+            .expect("responder closed");
+        match part {
+            ResponsePart::Status(s, _) => Some(s.as_u16()),
+            ResponsePart::Error(_) => None,
+            ResponsePart::Chunk(_) => panic!("chunk before status"),
+        }
+    }
+
+    /// Ollama-like mock: lists `llama3` on `/api/tags`; every inference POST
+    /// is counted, recorded, and answered with `script(call_index)` =
+    /// (status, delay ms). 5xx answers carry a dead-runner error body.
+    async fn spawn_scripted_backend(
+        script: Script,
+    ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<Bytes>>>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<Bytes>>> = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted backend");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let (c, b) = (calls.clone(), bodies.clone());
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/{*path}",
+                axum::routing::any(
+                    move |method: Method, uri: axum::extract::OriginalUri, body: Bytes| {
+                        let (c, b, script) = (c.clone(), b.clone(), script.clone());
+                        async move {
+                            let path = uri.0.path().to_string();
+                            if method == Method::GET && path == "/api/tags" {
+                                return (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({"models": [{"name": "llama3"}]})),
+                                );
+                            }
+                            if method != Method::POST {
+                                return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({})));
+                            }
+                            let n = c.fetch_add(1, SeqCst);
+                            b.lock_or_recover().push(body);
+                            let (status, delay) = script(n);
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            let status = StatusCode::from_u16(status).expect("status");
+                            if status.is_server_error() {
+                                (
+                                    status,
+                                    axum::Json(serde_json::json!(
+                                        {"error": "llama runner process has terminated"}
+                                    )),
+                                )
+                            } else {
+                                (
+                                    status,
+                                    axum::Json(serde_json::json!(
+                                        {"message": {"role": "assistant", "content": "ok"}, "done": true}
+                                    )),
+                                )
+                            }
+                        }
+                    },
+                ),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+        (url, calls, bodies)
+    }
+
+    /// Mock that lists `llama3` but closes every inference connection without
+    /// answering (a host that died between two health probes).
+    async fn spawn_dropping_backend() -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let posts = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dropping backend");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let p = posts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let p = p.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if head.starts_with("GET /api/tags") {
+                        let body = r#"{"models":[{"name":"llama3"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if head.starts_with("POST") {
+                        p.fetch_add(1, SeqCst);
+                        // Drop the socket without an answer.
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        (url, posts)
+    }
+
+    fn always(status: u16, delay_ms: u64) -> Script {
+        Arc::new(move |_| (status, delay_ms))
+    }
+
+    /// S5c of the field test: a host that answers 500 at once used to receive
+    /// every waiting request while the healthy host was busy.
+    #[tokio::test]
+    async fn fast_500_backend_does_not_swallow_the_queue() {
+        let (bad, bad_calls, _) = spawn_scripted_backend(always(500, 0)).await;
+        let (good, _, _) = spawn_scripted_backend(always(200, 150)).await;
+        let state = cooldown_state(vec![bad, good]);
+        arm_all(&state);
+        let mut rxs: Vec<_> = (0..4).map(|_| enqueue(&state, "priming")).collect();
+        let worker = tokio::spawn(run_worker(state.clone()));
+        for rx in rxs.iter_mut() {
+            assert_eq!(first_status(rx).await, Some(200));
+        }
+        worker.abort();
+        assert!(
+            bad_calls.load(SeqCst) <= 1,
+            "the failing host kept getting calls"
+        );
+    }
+
+    /// S5 of the field test: a host that drops connections (died after the
+    /// last probe) used to turn the whole queue into errors.
+    #[tokio::test]
+    async fn dropping_backend_does_not_swallow_the_queue() {
+        let (bad, bad_posts) = spawn_dropping_backend().await;
+        let (good, _, _) = spawn_scripted_backend(always(200, 150)).await;
+        let state = cooldown_state(vec![bad, good]);
+        arm_all(&state);
+        let mut rxs: Vec<_> = (0..4).map(|_| enqueue(&state, "priming")).collect();
+        let worker = tokio::spawn(run_worker(state.clone()));
+        for rx in rxs.iter_mut() {
+            assert_eq!(first_status(rx).await, Some(200));
+        }
+        worker.abort();
+        assert!(
+            bad_posts.load(SeqCst) <= 1,
+            "the dead host kept getting calls"
+        );
+    }
+
+    /// A request is tried at most 1 + MAX_REQUEUES (= 3) times; the third
+    /// failure reaches the client.
+    #[tokio::test]
+    async fn request_gets_the_error_after_two_requeues() {
+        let (bad, bad_calls, _) = spawn_scripted_backend(always(500, 0)).await;
+        let state = cooldown_state(vec![bad]);
+        arm_all(&state);
+        state.backend_cooldown_ms.store(50, SeqCst);
+        let mut rx = enqueue(&state, "priming");
+        let worker = tokio::spawn(run_worker(state.clone()));
+        assert_eq!(first_status(&mut rx).await, Some(500));
+        worker.abort();
+        assert_eq!(bad_calls.load(SeqCst), 3);
+    }
+
+    /// After the cooldown the host is tried again; a success clears its
+    /// failure streak.
+    #[tokio::test]
+    async fn backend_serves_again_after_its_cooldown() {
+        let script: Script = Arc::new(|n| if n == 0 { (500, 0) } else { (200, 0) });
+        let (url, calls, _) = spawn_scripted_backend(script).await;
+        let state = cooldown_state(vec![url]);
+        arm_all(&state);
+        state.backend_cooldown_ms.store(50, SeqCst);
+        let mut rx = enqueue(&state, "priming");
+        let worker = tokio::spawn(run_worker(state.clone()));
+        assert_eq!(first_status(&mut rx).await, Some(200));
+        worker.abort();
+        assert_eq!(calls.load(SeqCst), 2);
+        let b = &state.backends.lock_or_recover()[0];
+        assert_eq!(b.fail_streak, 0);
+        assert!(b.down_until.is_none());
+    }
+
+    /// A host that comes back online (restarted) starts without cooldown.
+    #[tokio::test]
+    async fn health_round_clears_cooldown_of_a_restarted_backend() {
+        let (url, _, _) = spawn_scripted_backend(always(200, 0)).await;
+        let state = cooldown_state(vec![url]);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            backends[0].is_online = false;
+            backends[0].down_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+            backends[0].fail_streak = 3;
+        }
+        let client = state.client.clone();
+        health_check_round(&state, &client, true, Duration::from_secs(2)).await;
+        let b = &state.backends.lock_or_recover()[0];
+        assert!(b.is_online);
+        assert!(b.down_until.is_none());
+        assert_eq!(b.fail_streak, 0);
     }
 }

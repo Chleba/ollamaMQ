@@ -69,7 +69,14 @@ impl RequestLogger {
 
         let (tx, rx) = mpsc::channel::<ReqRecord>(CHANNEL_CAPACITY);
         let handle = tokio::spawn(writer_loop(path, max_bytes, max_files.max(1), rx));
-        Ok((Self { tx, disabled: false, dropped: AtomicU64::new(0) }, handle))
+        Ok((
+            Self {
+                tx,
+                disabled: false,
+                dropped: AtomicU64::new(0),
+            },
+            handle,
+        ))
     }
 
     /// No-op logger used when `start` fails; `.log()` returns immediately.
@@ -92,7 +99,10 @@ impl RequestLogger {
         if self.tx.try_send(rec).is_err() {
             let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_multiple_of(1024) {
-                warn!(dropped = n, "request log channel full: dropped {} records so far", n);
+                warn!(
+                    dropped = n,
+                    "request log channel full: dropped {} records so far", n
+                );
             }
         }
     }
@@ -263,7 +273,8 @@ mod tests {
 
         const MAX_BYTES: u64 = 500;
         const MAX_FILES: usize = 2;
-        let (logger, handle) = RequestLogger::start(path_str.clone(), MAX_BYTES, MAX_FILES).unwrap();
+        let (logger, handle) =
+            RequestLogger::start(path_str.clone(), MAX_BYTES, MAX_FILES).unwrap();
 
         for i in 0..30 {
             logger.log(rec(i));
@@ -289,8 +300,14 @@ mod tests {
         assert!(cur <= MAX_BYTES, "current file {}B exceeds max_bytes", cur);
 
         // Both rotated files exist after enough data flowed through...
-        assert!(file_size(&format!("{}.0", path_str)) > 0, ".0 missing or empty");
-        assert!(file_size(&format!("{}.1", path_str)) > 0, ".1 missing or empty");
+        assert!(
+            file_size(&format!("{}.0", path_str)) > 0,
+            ".0 missing or empty"
+        );
+        assert!(
+            file_size(&format!("{}.1", path_str)) > 0,
+            ".1 missing or empty"
+        );
         // ...and never more than max_files rotated files exist.
         for i in MAX_FILES..MAX_FILES + 3 {
             assert_eq!(

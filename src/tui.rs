@@ -421,8 +421,7 @@ impl TuiDashboard {
                                 } else {
                                     self.expanded_backends.insert(url);
                                 }
-                            } else if self.active_panel == Panel::Logs
-                                && key.code == KeyCode::Enter
+                            } else if self.active_panel == Panel::Logs && key.code == KeyCode::Enter
                             {
                                 // Enter on a logs row opens the full-content
                                 // detail view; rows without captured content
@@ -433,11 +432,7 @@ impl TuiDashboard {
                                     .filter(|&i| i < snapshot.logs.len())
                                 {
                                     let ev = &snapshot.logs[i];
-                                    if ev
-                                        .content
-                                        .as_deref()
-                                        .is_some_and(|c| !c.is_empty())
-                                    {
+                                    if ev.content.as_deref().is_some_and(|c| !c.is_empty()) {
                                         self.log_detail = Some(LogDetail {
                                             event: ev.clone(),
                                             offset: 0,
@@ -951,8 +946,7 @@ impl TuiDashboard {
         // content area gets whatever remains. Clamp the scroll offset to it.
         let header_len = 6;
         let footer_len = 1;
-        let visible =
-            inner.height.saturating_sub(header_len + footer_len) as usize;
+        let visible = inner.height.saturating_sub(header_len + footer_len) as usize;
         detail.offset = detail.offset.min(total_visual.saturating_sub(visible));
 
         let header = Paragraph::new(Text::from(vec![
@@ -989,9 +983,8 @@ impl TuiDashboard {
             .collect();
         f.render_widget(Paragraph::new(content), chunks[1]);
 
-        let footer =
-            Paragraph::new("j/k: scroll  PgUp/PgDn: page  q/Esc: close")
-                .style(Style::default().fg(Color::DarkGray));
+        let footer = Paragraph::new("j/k: scroll  PgUp/PgDn: page  q/Esc: close")
+            .style(Style::default().fg(Color::DarkGray));
         f.render_widget(footer, chunks[2]);
     }
 
@@ -1190,7 +1183,10 @@ impl TuiDashboard {
                                 Style::default().fg(Color::Green),
                             ),
                             if let Some(id) = &r.identifier {
-                                Span::styled(format!(" [{}]", id), Style::default().fg(Color::Green))
+                                Span::styled(
+                                    format!(" [{}]", id),
+                                    Style::default().fg(Color::Green),
+                                )
                             } else {
                                 Span::raw("")
                             },
@@ -1559,7 +1555,12 @@ impl TuiDashboard {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() % 86400)
             .unwrap_or(0);
-        format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+        format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
     }
 
     fn render_logs(&self, snapshot: &StateSnapshot) -> Table<'static> {
@@ -1577,9 +1578,7 @@ impl TuiDashboard {
                     .as_deref()
                     .map(|u| u.replace("http://", "").replace("https://", ""))
                     .unwrap_or_else(|| "-".into());
-                let info_style = if ev.info.starts_with("dropped")
-                    || ev.info.contains("rejected")
-                {
+                let info_style = if ev.info.starts_with("dropped") || ev.info.contains("rejected") {
                     Style::default().fg(Color::Red)
                 } else {
                     Style::default().fg(Color::Gray)
@@ -1707,8 +1706,7 @@ mod tests {
 
     /// Everything the dashboard painted, as plain text.
     fn painted(dash: &mut TuiDashboard, snapshot: &StateSnapshot) -> String {
-        let mut terminal =
-            Terminal::new(TestBackend::new(140, 45)).expect("in-memory terminal");
+        let mut terminal = Terminal::new(TestBackend::new(140, 45)).expect("in-memory terminal");
         terminal.draw(|f| dash.render(f, snapshot)).expect("render");
         let buf = terminal.backend().buffer();
         let area = *buf.area();
@@ -1763,7 +1761,10 @@ mod tests {
         let snap = snapshot(vec![user("alice", 2, 1, 41, 3), user("bob", 0, 0, 7, 0)]);
         let screen = painted(&mut dash, &snap);
 
-        assert!(screen.contains("Active Users"), "users panel missing:\n{screen}");
+        assert!(
+            screen.contains("Active Users"),
+            "users panel missing:\n{screen}"
+        );
         assert!(screen.contains("alice"), "alice missing:\n{screen}");
         assert!(screen.contains("bob"), "bob missing:\n{screen}");
         assert!(screen.contains("10.0.0.7"), "last IP missing:\n{screen}");

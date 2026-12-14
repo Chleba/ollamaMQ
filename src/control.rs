@@ -262,11 +262,7 @@ pub async fn probe_backend(
                 }
                 Ok(res) => {
                     bad_endpoints.insert("/api/ps".to_string());
-                    debug!(
-                        "Backend {} /api/ps returned status: {}",
-                        url,
-                        res.status()
-                    );
+                    debug!("Backend {} /api/ps returned status: {}", url, res.status());
                 }
                 Err(e) => {
                     debug!("Backend {} /api/ps error: {}", url, e);
@@ -511,7 +507,8 @@ pub fn apply_probe(b: &mut BackendStatus, probe: BackendProbe) {
     for e in &probe.good_endpoints {
         b.known_bad_endpoints.remove(e);
     }
-    b.known_bad_endpoints.extend(probe.bad_endpoints.iter().cloned());
+    b.known_bad_endpoints
+        .extend(probe.bad_endpoints.iter().cloned());
 }
 
 /// Outcome of probing the LM Studio native model list. Distinguishes a real
@@ -533,12 +530,13 @@ async fn probe_lmstudio_native(
     token: Option<&str>,
     timeout: Duration,
 ) -> NativeProbeOutcome {
-    let mut req = client.get(format!("{}/api/v1/models", url)).timeout(timeout);
+    let mut req = client
+        .get(format!("{}/api/v1/models", url))
+        .timeout(timeout);
     if let Some(t) = token {
         req = req.header("Authorization", format!("Bearer {}", t));
     }
-    let res = match req.send().await
-    {
+    let res = match req.send().await {
         Ok(r) => r,
         Err(_) => return NativeProbeOutcome::Unknown,
     };
@@ -685,7 +683,10 @@ pub fn resolve_model_name(b: &BackendStatus, requested: &str) -> Option<String> 
 /// those as errors instead.
 fn is_already_loaded(b: &BackendStatus, name: &str) -> bool {
     match resolve_model_name(b, name) {
-        Some(canonical) => b.loaded_models.iter().any(|m| smart_model_match_one(&canonical, m)),
+        Some(canonical) => b
+            .loaded_models
+            .iter()
+            .any(|m| smart_model_match_one(&canonical, m)),
         None => false,
     }
 }
@@ -913,7 +914,8 @@ pub fn apply_model_config(state: &Arc<AppState>) -> usize {
                 let (resident, lmstudio, native_models, control_timeout) = {
                     let backends = st.backends.lock_or_recover();
                     let b = backends.get(backend_idx);
-                    let resident = b.is_some_and(|b| b.is_online && is_already_loaded(b, &cfg.name));
+                    let resident =
+                        b.is_some_and(|b| b.is_online && is_already_loaded(b, &cfg.name));
                     (
                         resident,
                         b.map(|b| b.lmstudio).unwrap_or(false),
@@ -1015,10 +1017,7 @@ pub fn apply_model_config(state: &Arc<AppState>) -> usize {
                         user: "-".into(),
                         model: Some(cfg.name.clone()),
                         backend: None,
-                        info: format!(
-                            "load '{}' skipped: already loaded on {}",
-                            cfg.name, url
-                        ),
+                        info: format!("load '{}' skipped: already loaded on {}", cfg.name, url),
                         content: None,
                     });
                     continue;
@@ -1148,11 +1147,14 @@ async fn fetch_lmstudio_instance_id(
     canonical: &str,
     control_timeout: Duration,
 ) -> Result<String, String> {
-    let mut req = client.get(format!("{}/api/v1/models", url)).timeout(control_timeout);
+    let mut req = client
+        .get(format!("{}/api/v1/models", url))
+        .timeout(control_timeout);
     if let Some(t) = token {
         req = req.header("Authorization", format!("Bearer {}", t));
     }
-    let res = req.send()
+    let res = req
+        .send()
         .await
         .map_err(|e| format!("request failed: {}", e))?;
     let body = res
@@ -1206,8 +1208,7 @@ async fn execute_unload(
         {
             Some(id) => id,
             None => {
-                fetch_lmstudio_instance_id(client, url, token, canonical, control_timeout)
-                    .await?
+                fetch_lmstudio_instance_id(client, url, token, canonical, control_timeout).await?
             }
         };
 
@@ -1727,6 +1728,8 @@ mod tests {
             family_fail_counts: HashMap::new(),
             forced_api: BackendApiType::EMPTY,
             declared_models: Vec::new(),
+            down_until: None,
+            fail_streak: 0,
         }
     }
 
@@ -1833,7 +1836,10 @@ mod tests {
         let elapsed = started.elapsed();
         acceptor.abort();
 
-        assert!(!probe.is_online, "a backend that never answers is not online");
+        assert!(
+            !probe.is_online,
+            "a backend that never answers is not online"
+        );
         assert!(
             elapsed < Duration::from_secs(5),
             "probe took {:?} — it inherited the client timeout",
@@ -1989,10 +1995,7 @@ mod tests {
         assert!(probe.loaded_models.contains("mock/qwen2-7b-instance")); // native
         assert_eq!(probe.native_models.len(), 2);
         assert!(probe.native_models.iter().any(|m| m.key == "mock/qwen2-7b"));
-        assert_eq!(
-            probe.loaded_ctx.get("qwen2.5:7b"),
-            Some(&2048)
-        );
+        assert_eq!(probe.loaded_ctx.get("qwen2.5:7b"), Some(&2048));
     }
 
     #[tokio::test]
@@ -2183,14 +2186,28 @@ mod tests {
         let client = reqwest::Client::new();
         let probe = probe_backend(&client, &url, None, &HashSet::new(), PROBE_TIMEOUT).await;
 
-        assert_eq!(probe.api_type, ApiSet::SYSTEMONE, "no Ollama/OpenAI residue");
+        assert_eq!(
+            probe.api_type,
+            ApiSet::SYSTEMONE,
+            "no Ollama/OpenAI residue"
+        );
         assert!(probe.available_models.contains("clm-latest"));
     }
 
     #[test]
     fn supports_control_is_containment_not_set_equality() {
-        assert!(supports_control(&test_backend(BackendApiType::Ollama, false, &[], &[])));
-        assert!(supports_control(&test_backend(BackendApiType::Both, false, &[], &[])));
+        assert!(supports_control(&test_backend(
+            BackendApiType::Ollama,
+            false,
+            &[],
+            &[]
+        )));
+        assert!(supports_control(&test_backend(
+            BackendApiType::Both,
+            false,
+            &[],
+            &[]
+        )));
         // The regression this guards: probing merged a second family into a
         // backend that still has Ollama's `/api/generate` load path.
         assert!(supports_control(&test_backend(
@@ -2200,10 +2217,25 @@ mod tests {
             &[]
         )));
         // System One alone has no model-control API — load is implicit there.
-        assert!(!supports_control(&test_backend(ApiSet::SYSTEMONE, false, &[], &[])));
-        assert!(!supports_control(&test_backend(BackendApiType::OpenAi, false, &[], &[])));
+        assert!(!supports_control(&test_backend(
+            ApiSet::SYSTEMONE,
+            false,
+            &[],
+            &[]
+        )));
+        assert!(!supports_control(&test_backend(
+            BackendApiType::OpenAi,
+            false,
+            &[],
+            &[]
+        )));
         // LM Studio's native API is its own positive observation.
-        assert!(supports_control(&test_backend(ApiSet::SYSTEMONE, true, &[], &[])));
+        assert!(supports_control(&test_backend(
+            ApiSet::SYSTEMONE,
+            true,
+            &[],
+            &[]
+        )));
     }
 
     #[test]
@@ -2699,15 +2731,7 @@ mod tests {
             display_name: None,
             loaded_instance_ids: vec!["cached-instance".into()],
         }];
-        execute_unload(
-            &client,
-            &url,
-            None,
-            true,
-            "mock/qwen2-7b",
-            to,
-            &cached
-        )
+        execute_unload(&client, &url, None, true, "mock/qwen2-7b", to, &cached)
             .await
             .unwrap();
         {
@@ -2730,7 +2754,7 @@ mod tests {
         // Smart match: tag/case variations of the resident model count too
         assert!(is_already_loaded(&b, "QWEN2.5"));
         assert!(!is_already_loaded(&b, "llama3")); // available but not resident
-        assert!(!is_already_loaded(&b, "nope"));  // unresolvable -> false (error path)
+        assert!(!is_already_loaded(&b, "nope")); // unresolvable -> false (error path)
     }
 
     #[test]
@@ -2767,14 +2791,17 @@ mod tests {
             backends[0].available_models = Arc::new(["qwen2.5:7b".to_string()].into());
             backends[0].loaded_models = Arc::new(["qwen2.5:7b".to_string()].into());
         }
-        state.model_config.lock_or_recover().push(crate::config::ModelConfig {
-            name: "qwen2.5:7b".into(),
-            identifier: None,
-            max_ctx: None,
-            keep_alive: None,
-            max_concurrent_requests: 1,
-            backends: Vec::new(),
-        });
+        state
+            .model_config
+            .lock_or_recover()
+            .push(crate::config::ModelConfig {
+                name: "qwen2.5:7b".into(),
+                identifier: None,
+                max_ctx: None,
+                keep_alive: None,
+                max_concurrent_requests: 1,
+                backends: Vec::new(),
+            });
 
         assert_eq!(apply_model_config(&state), 1);
 
@@ -2787,11 +2814,19 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(info.contains("skipped"), "expected a skip event, got: {}", info);
+        assert!(
+            info.contains("skipped"),
+            "expected a skip event, got: {}",
+            info
+        );
 
         // No load request may have hit the backend.
         let calls = calls.lock_or_recover();
-        assert!(calls.is_empty(), "no control call expected, got {:?}", calls);
+        assert!(
+            calls.is_empty(),
+            "no control call expected, got {:?}",
+            calls
+        );
     }
 
     #[tokio::test]
@@ -2819,21 +2854,29 @@ mod tests {
             backends[0].loaded_models = Arc::new(["qwen2.5:7b".to_string()].into());
             backends[0].loaded_ctx.insert("qwen2.5:7b".into(), 2048);
         }
-        state.model_config.lock_or_recover().push(crate::config::ModelConfig {
-            name: "qwen2.5:7b".into(),
-            identifier: None,
-            max_ctx: Some(16384),
-            keep_alive: None,
-            max_concurrent_requests: 1,
-            backends: Vec::new(),
-        });
+        state
+            .model_config
+            .lock_or_recover()
+            .push(crate::config::ModelConfig {
+                name: "qwen2.5:7b".into(),
+                identifier: None,
+                max_ctx: Some(16384),
+                keep_alive: None,
+                max_concurrent_requests: 1,
+                backends: Vec::new(),
+            });
 
         assert_eq!(apply_model_config(&state), 1);
 
         // Wait for the load op to finish and be recorded in history.
         let mut ok = false;
         for _ in 0..200 {
-            if state.control_history.lock_or_recover().back().is_some_and(|r| r.ok) {
+            if state
+                .control_history
+                .lock_or_recover()
+                .back()
+                .is_some_and(|r| r.ok)
+            {
                 ok = true;
                 break;
             }
@@ -2846,8 +2889,9 @@ mod tests {
         // /api/v1/models/unload + /api/v1/models/load).
         let calls = calls.lock_or_recover();
         assert!(
-            calls.iter().any(|(ep, b)| ep == "/api/v1/models/unload"
-                && b["instance_id"] == "qwen2.5:7b"),
+            calls
+                .iter()
+                .any(|(ep, b)| ep == "/api/v1/models/unload" && b["instance_id"] == "qwen2.5:7b"),
             "expected an unload call, got {:?}",
             *calls
         );
@@ -2889,7 +2933,10 @@ mod tests {
 
         // A port selector covers BOTH Ollama backends — only the first one
         // used to be targeted, so the model silently loaded on one of them.
-        assert_eq!(config_targets(&state, &cfg(vec![":11434".into()])), vec![0, 1]);
+        assert_eq!(
+            config_targets(&state, &cfg(vec![":11434".into()])),
+            vec![0, 1]
+        );
         // An exact URL still resolves to exactly its backend.
         assert_eq!(
             config_targets(&state, &cfg(vec!["http://10.0.0.2:11434".into()])),
@@ -2916,9 +2963,7 @@ mod tests {
         let app = Router::new().route(
             "/api/tags",
             get(|headers: axum::http::HeaderMap| async move {
-                if headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
+                if headers.get("authorization").and_then(|v| v.to_str().ok())
                     == Some("Bearer sekrit")
                 {
                     Json(json!({ "models": [{ "name": "llama3" }]})).into_response()
@@ -2982,14 +3027,17 @@ mod tests {
             // A generation is in flight — a load is refused outright while it runs.
             backends[0].active_requests = 1;
         }
-        state.model_config.lock_or_recover().push(crate::config::ModelConfig {
-            name: "llama3".into(),
-            identifier: None,
-            max_ctx: None,
-            keep_alive: None,
-            max_concurrent_requests: 1,
-            backends: Vec::new(),
-        });
+        state
+            .model_config
+            .lock_or_recover()
+            .push(crate::config::ModelConfig {
+                name: "llama3".into(),
+                identifier: None,
+                max_ctx: None,
+                keep_alive: None,
+                max_concurrent_requests: 1,
+                backends: Vec::new(),
+            });
 
         apply_model_config(&state);
 
@@ -3011,7 +3059,12 @@ mod tests {
 
         let mut ok = false;
         for _ in 0..200 {
-            if state.control_history.lock_or_recover().back().is_some_and(|r| r.ok) {
+            if state
+                .control_history
+                .lock_or_recover()
+                .back()
+                .is_some_and(|r| r.ok)
+            {
                 ok = true;
                 break;
             }
@@ -3045,21 +3098,29 @@ mod tests {
             backends[0].api_type = BackendApiType::Ollama;
             backends[0].available_models = Arc::new(["llama3:latest".to_string()].into());
         }
-        state.model_config.lock_or_recover().push(crate::config::ModelConfig {
-            name: "llama3".into(),
-            identifier: None,
-            max_ctx: None,
-            keep_alive: None,
-            max_concurrent_requests: 1,
-            backends: Vec::new(),
-        });
+        state
+            .model_config
+            .lock_or_recover()
+            .push(crate::config::ModelConfig {
+                name: "llama3".into(),
+                identifier: None,
+                max_ctx: None,
+                keep_alive: None,
+                max_concurrent_requests: 1,
+                backends: Vec::new(),
+            });
 
         apply_model_config(&state);
 
         // Wait for the load op to finish and be recorded in history.
         let mut ok = false;
         for _ in 0..200 {
-            if state.control_history.lock_or_recover().back().is_some_and(|r| r.ok) {
+            if state
+                .control_history
+                .lock_or_recover()
+                .back()
+                .is_some_and(|r| r.ok)
+            {
                 ok = true;
                 break;
             }
