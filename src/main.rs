@@ -311,6 +311,12 @@ async fn main() {
     // probe round running first would classify it `???` and leave it there for
     // a whole tick.
     state.apply_backend_kinds(&backend_kinds);
+    if let Some(secs) = file_cfg.settings.backend_cooldown_secs {
+        state.backend_cooldown_ms.store(
+            secs.saturating_mul(1000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 
     let worker_state = state.clone();
     tokio::spawn(async move {
