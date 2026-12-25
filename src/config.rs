@@ -60,9 +60,12 @@ pub struct Settings {
     /// it before answering 503 (default 60).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_timeout: Option<u64>,
-    /// Max simultaneous in-flight requests per backend (default 1 — the
-    /// historical one-request-per-backend behavior). Per-model sub-limits come
-    /// from each model entry's `max_concurrent_requests`.
+    /// Max simultaneous in-flight requests per backend. When omitted, the
+    /// default is derived from the highest configured
+    /// `models[].max_concurrent_requests` (so a per-model limit of N isn't
+    /// silently capped at 1); with no models configured it falls back to 1 —
+    /// the historical one-request-per-backend behavior. Per-model sub-limits
+    /// come from each model entry's `max_concurrent_requests`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_per_backend: Option<u32>,
     /// Path of the size-rotated request log file (default
@@ -107,8 +110,11 @@ pub struct Backend {
     /// Optional API key sent to this backend as
     /// `Authorization: Bearer <token>` on every request the proxy makes to
     /// it — proxied inference, model listings and metadata reads, health
-    /// probes, and model load/unload control ops. A client's own auth header
-    /// is never overridden.
+    /// probes, and model load/unload control ops. A configured token always
+    /// wins: it replaces any client-supplied `Authorization` header (and any
+    /// client `X-Api-Key` header is removed), so client credentials never
+    /// leak upstream. Without a configured token the client's own auth
+    /// headers are forwarded untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     /// Pin this backend's API family instead of waiting for the health probe to

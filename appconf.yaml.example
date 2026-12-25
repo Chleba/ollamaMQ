@@ -20,8 +20,10 @@
 # Each entry is either a plain URL, or an object with `url` plus an optional
 # `token`. The token is sent to that backend as `Authorization: Bearer <token>`
 # on every request the proxy makes to it — proxied inference, model listings,
-# health probes and model load/unload. A client's own Authorization header is
-# always forwarded untouched (the token only fills in when none was provided).
+# health probes and model load/unload. A configured token always wins: any
+# client `Authorization` header is replaced and any client `X-Api-Key` header
+# is removed, so client credentials never leak upstream. Without a token the
+# client's own auth headers are forwarded untouched.
 backends:
   - http://10.137.1.1:11434        # Ollama — no auth needed
   - url: http://10.137.1.2:11434   # object form, e.g. for a backend behind an
@@ -70,7 +72,9 @@ settings:
 #   keep_alive               seconds to stay resident after load (Ollama only;
 #                            default: settings.load_keep_alive; -1 = forever)
 #   max_concurrent_requests  max in-flight requests for this model on one backend
-#                            (default 1; also bounded by settings.max_concurrent_per_backend).
+#                            (default 1; also bounded by settings.max_concurrent_per_backend,
+#                            whose omitted default is derived from the highest
+#                            max_concurrent_requests across all model entries).
 #                            Keyed on the model's base name, so the same budget applies
 #                            however the client spells it: 'qwen3.8-27b',
 #                            'qwen/qwen3.8-27b' and 'unsloth/qwen3.8-27b@q8_0' all count

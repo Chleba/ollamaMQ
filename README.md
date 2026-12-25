@@ -17,7 +17,7 @@
 - **Backend Health Checks**: Automatically monitors backend status every 10 seconds. All backends are probed **concurrently**, each request bounded by its own 5-second timeout, so one unresponsive backend can't hold up everyone else's status. Probes cover both API type (Ollama vs OpenAI) and the list of currently available models (via `/api/tags` and `/v1/models`). Endpoints a backend rejects are remembered and skipped until re-checked, so incompatible backends don't spam warnings. Offline instances are temporarily skipped and marked in the TUI.
 - **Fail-Fast for Unsatisfiable Requests**: If no online backend can ever serve a queued request (wrong API family or model absent everywhere), it is answered with `503` after `stuck_timeout` seconds instead of hanging forever. Requests merely waiting for a busy or loading backend are unaffected.
 - **Backend Cooldown and Requeue**: When an inference call fails with a 5xx or a connection error (not a timeout), the backend rests for `settings.backend_cooldown_secs` seconds (default 5), doubling with each failure in a row up to 12x, and the request goes back to the front of its user's queue, at most twice. A backend that fails fast (a dead runner, or a host that just went down) would otherwise always look free and take every waiting request before the next health probe. A health probe that sees the backend come back online ends the cooldown.
-- **Per-Model Concurrency Limits**: Each model entry's `max_concurrent_requests` caps how many in-flight requests one backend may serve for that model, bounded globally by `settings.max_concurrent_per_backend` (default 1 — the historical one-request-per-backend behavior; raise it to let a single backend handle several requests at once). The limit is keyed on the model's base name, so it applies no matter how the client spells it — `qwen3.8-27b`, `qwen/qwen3.8-27b` and `unsloth/qwen3.8-27b@q8_0` all draw on the same budget as the configured entry.
+- **Per-Model Concurrency Limits**: Each model entry's `max_concurrent_requests` caps how many in-flight requests one backend may serve for that model, bounded globally by `settings.max_concurrent_per_backend`; when that setting is omitted, the default is derived from the highest configured `max_concurrent_requests` across all model entries (so a per-model limit of N isn't silently capped at 1), falling back to 1 — the historical one-request-per-backend behavior — when no models are configured. Set it explicitly to let a single backend handle several requests at once. The limit is keyed on the model's base name, so it applies no matter how the client spells it — `qwen3.8-27b`, `qwen/qwen3.8-27b` and `unsloth/qwen3.8-27b@q8_0` all draw on the same budget as the configured entry.
 - **Metadata Reads Never Queue**: `/`, `/api/tags`, `/api/ps`, `/api/version`, `/api/show`, `/v1/models` and `/v1/models/{model}` don't run inference, so they neither wait for a free backend slot nor occupy one — a chat UI polling `/api/tags` on a timer is answered immediately instead of queueing behind a multi-minute generation (or a model load) with the default `max_concurrent_per_backend: 1`.
 - **Per-User Queuing**: Each user (identified by the `X-User-ID` header) has their own FIFO queue, capped at 100 waiting requests — beyond that the proxy answers `429` rather than growing the queue.
 - **Bounded Memory**: A queued request holds its whole body until a backend takes it, so bodies are capped two ways: `settings.max_body_bytes` per request (default 64 MiB, `413` beyond it) and `settings.max_queued_bytes` across all queues at once (default 512 MiB, `503` beyond it). A request is always admitted when the queues are empty, so an oversized body can never lock the proxy out of making progress. `/api/blobs/{digest}` keeps a separate 1 GiB allowance for model-layer uploads.
@@ -330,7 +330,10 @@ settings:
   allow_all_routes: false      # also proxy non-standard endpoints as fallback (default false)
   webui: true                  # serve the web dashboard at /ui (default true; --no-webui or NO_WEBUI=true also disable it)
   stuck_timeout: 60            # fail-fast 503 after N s when no backend can ever serve a queued request (default 60)
-  max_concurrent_per_backend: 1  # global cap of in-flight requests per backend; raise to let one backend handle several at once (default 1).
+  max_concurrent_per_backend: 1  # global cap of in-flight requests per backend; raise to let one backend handle
+                                 # several at once. When omitted, the default is derived from the highest configured
+                                 # models[].max_concurrent_requests (1 if no models are set), so a per-model limit
+                                 # isn't silently capped at 1.
                                  # Metadata reads (/api/tags, /api/ps, /api/show, /v1/models, ...) are exempt: they
                                  # neither wait for a slot nor take one.
   max_body_bytes: 67108864       # largest request body accepted, 413 beyond it (default 64 MiB).
@@ -443,7 +446,7 @@ When running in Docker on Linux to access a host-based Ollama:
 The Dockerfile uses a multi-stage build:
 
 - **Build stage**: Uses `rust:1.97-alpine` (pinned) to compile the release binary
-- **Runtime stage**: Uses `alpine:3.20` with only `ca-certificates` for a minimal footprint (~10MB)
+- **Runtime stage**: Uses `alpine:3.20` with `ca-certificates` and `libgcc` for a minimal footprint (~10MB)
 
 ### Persistent Data
 
@@ -523,31 +526,15 @@ docker run -d \
 
 ## 📦 Publishing to Docker Hub
 
-Pushing a version tag (`v*`) publishes the image automatically via `.github/workflows/docker-publish.yml` (it needs the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`). To publish by hand instead, follow these steps:
+Pushing a version tag (`v*`) publishes the image automatically via `.github/workflows/docker-publish.yml` (it needs the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`).
 
-1. **Update Version**: Update the version number in `Cargo.toml`.
-2. **Build and Tag**:
+To publish by hand, use the `publish-docker.sh` script. It reads the version from `Cargo.toml`, builds the multi-arch image (`linux/amd64` + `linux/arm64`, same as CI) tagged `v<version>` and `latest`, shows the exact build/push commands and asks for confirmation before pushing anything:
 
-   ```bash
-   # Build the image for the current version
-   docker build -t chlebon/ollamamq:v0.2.4 .
-   
-   # Tag it as latest
-   docker tag chlebon/ollamamq:v0.2.4 chlebon/ollamamq:latest
-   ```
+```bash
+./publish-docker.sh
+```
 
-3. **Push to Hub**:
-
-   ```bash
-   # Log in to Docker Hub (if not already logged in)
-   docker login
-   
-   # Push the versioned tag
-   docker push chlebon/ollamamq:v0.2.4
-   
-   # Push the latest tag
-   docker push chlebon/ollamamq:latest
-   ```
+The script relies on an existing `docker login`. Alternatively, export `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token) before running it — the token is piped to `docker login --password-stdin` and is never stored by the script.
 
 ## 🧪 Development
 
